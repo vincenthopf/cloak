@@ -35,14 +35,21 @@ uv run python scripts/check_dist.py
 
 ## Commands
 
-Start one managed browser session in the foreground:
+For agent shells, detach the browser owner and wait for verified readiness:
+
+```bash
+cloak-browse start --background --headless --startup-timeout 120
+```
+
+This returns only after the browser and harness reach the running phase. Startup output is retained in a unique log under the cache directory. A failed child exits with an error. A readiness timeout returns `124` and requests shutdown of the recorded child session. Inspect status before retrying because shutdown may still be in progress. The first binary download may need a longer startup timeout.
+
+Without `--background`, start owns the browser in the foreground. Do not run this form under a short command timeout:
 
 ```bash
 cloak-browse start
 cloak-browse start --headless
 cloak-browse start --profile ~/.local/share/cloak-profile
 cloak-browse start --proxy http://user:pass@proxy.example:8080
-cloak-browse start --backend playwright
 ```
 
 Run trusted Python through browser-harness:
@@ -67,7 +74,7 @@ cloak-browse stop
 
 CloakBrowse supports one local managed session. It binds CDP to `127.0.0.1:9333` and uses the browser-harness daemon name `cloak` inside a per-session private runtime directory.
 
-The `start` process owns the live CloakBrowser object and remains in the foreground. Session state records the owner process identity, a session UUID, and the browser UUID exposed by the CDP WebSocket URL. `stop` writes a private, session-scoped shutdown request. The foreground owner receives that request and closes the daemon and browser through their supported APIs.
+The `start` process owns the live CloakBrowser object. It remains in the foreground unless `--background` launches an independent owner process. Session state records the owner process identity, a session UUID, and the browser UUID exposed by the CDP WebSocket URL. `stop` writes a private, session-scoped shutdown request. The foreground owner receives that request and closes the daemon and browser through their supported APIs.
 
 CloakBrowse never sends a signal to a PID read from a stale file. If the `start` process crashes and its browser remains alive, the state becomes `orphaned`; close that browser manually. This narrower contract prevents PID reuse from terminating an unrelated process.
 
@@ -143,11 +150,11 @@ cloak-browse run "cdp('Input.insertText', text='hello@example.com')"
 
 Use `press_key()` for Enter, Tab, Escape, arrows, and shortcuts. Do not implement text entry with a per-character `press_key()` loop.
 
-For authenticated proxies, use `--backend playwright`. CloakBrowser 0.3.25 documents that its Patchright backend does not support proxy authentication.
+CloakBrowser uses stock Playwright and supports authenticated proxies directly. The deprecated `--backend` option remains accepted for command compatibility, but `patchright` is mapped to Playwright with a diagnostic because CloakBrowser removed Patchright support in 0.4.0.
 
 ## Dependency and release policy
 
-Runtime dependencies are exact pins in `pyproject.toml`; `uv.lock` is the complete cross-platform resolution. CloakBrowser 0.3.25 is intentionally retained because it supports the existing `--backend patchright|playwright` CLI contract. Update CloakBrowser, Playwright, Patchright, browser-harness, and websockets as one tested set, then regenerate the lockfile and run all platform and browser integration jobs.
+Runtime dependencies are exact pins in `pyproject.toml`; `uv.lock` is the complete cross-platform resolution. CloakBrowser and Playwright are kept on their current compatible releases. Browser-harness currently requires websockets 15.0.1, so that package remains pinned until browser-harness supports a newer release. Regenerate the lockfile and run all platform and browser integration jobs whenever the tested set changes.
 
 `cloak_browse/_version.py` is the package version source. `scripts/check_release.py` verifies the Hatch version path, changelog, README, and release tag. Before creating `vX.Y.Z`, replace `Unreleased` in the matching changelog heading with an ISO date. The release workflow validates the exact tagged commit before publishing its wheel and sdist.
 

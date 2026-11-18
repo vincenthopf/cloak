@@ -10,12 +10,14 @@ CloakBrowse runs one local managed browser on `127.0.0.1:9333` and one isolated 
 ## Start and inspect
 
 ```bash
-cloak-browse start
-cloak-browse start --headless
+cloak-browse start --background
+cloak-browse start --background --headless
 cloak-browse status --json
 ```
 
-`start` stays in the foreground because it owns the browser handle. Leave it running while issuing commands from another shell.
+Use `start --background` in agent shells. It returns after browser and harness readiness and retains startup logs under the cache directory. Set `--startup-timeout` above the expected first-download duration. A timeout returns `124` and requests shutdown. Inspect status before retrying.
+
+Without `--background`, `start` stays in the foreground because it owns the browser handle. Do not put that form under a short command timeout. Leave it running in a separate managed shell.
 
 Before starting, inspect `cloak-browse status --json`. Do not start when `state` is `foreign_endpoint`, `orphaned`, or `degraded`. Resolve the reported condition first.
 
@@ -71,4 +73,4 @@ If `status --json` reports `orphaned`, close the remaining browser manually, the
 
 `status --json` emits one schema-versioned JSON value on stdout. Diagnostics use stderr. Exit `0` covers `stopped`, `starting`, `running`, and `stopping`; exit `1` covers invalid, stale, orphaned, degraded, and foreign states.
 
-Raw proxy credentials are not persisted or printed. For an authenticated proxy, start with `--backend playwright` because the pinned CloakBrowser Patchright backend does not support proxy authentication.
+Raw proxy credentials are not persisted or printed. CloakBrowser uses stock Playwright and supports authenticated proxies directly. Do not pass the deprecated `--backend` option in new commands.

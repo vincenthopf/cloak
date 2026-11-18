@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .browser import BrowserHandle, BrowserLauncher, BrowserOptions
 from .cdp import CdpClient, CdpSnapshot
@@ -101,10 +101,18 @@ class CloakBrowseRuntime:
             self._error("cannot establish a safe identity for the start process")
             return 1
 
+        if options.backend != "playwright":
+            self._diagnostic(
+                "--backend patchright is deprecated and no longer supported by "
+                "CloakBrowser; using playwright"
+            )
+
         timestamp = self._timestamp()
         session = SessionRecord(
             schema_version=SESSION_SCHEMA_VERSION,
-            session_id=str(uuid4()),
+            session_id=str(UUID(os.environ["CLOAK_BROWSE_LAUNCH_ID"]))
+            if os.environ.get("CLOAK_BROWSE_LAUNCH_ID")
+            else str(uuid4()),
             phase="starting",
             owner_pid=os.getpid(),
             owner_started=owner_started,
@@ -113,7 +121,7 @@ class CloakBrowseRuntime:
             cdp_browser_id=None,
             daemon_name=DAEMON_NAME,
             browser_version=None,
-            backend=options.backend,
+            backend="playwright",
             mode="headless" if options.headless else "headed",
             profile=(
                 str(Path(options.profile).expanduser())
@@ -152,7 +160,6 @@ class CloakBrowseRuntime:
                     profile=options.profile,
                     headless=options.headless,
                     humanize=options.humanize,
-                    backend=options.backend,
                 )
             )
             ready = cdp.wait_ready(timeout=15.0)
@@ -161,7 +168,6 @@ class CloakBrowseRuntime:
                     ready.error or "CDP endpoint did not become WebSocket-ready"
                 )
             session = session.with_updates(
-                phase="running",
                 cdp_browser_id=ready.browser_id,
                 browser_version=ready.browser_version,
                 updated_at=self._timestamp(),
@@ -173,6 +179,11 @@ class CloakBrowseRuntime:
                 raise RuntimeError(
                     f"browser-harness daemon did not start: {daemon_start.error}"
                 )
+            session = session.with_updates(
+                phase="running",
+                updated_at=self._timestamp(),
+            )
+            self.store.write(session)
             self._print_start_summary(session)
             result = self._wait_for_shutdown(session, cdp)
         except KeyboardInterrupt:
@@ -324,9 +335,9 @@ class CloakBrowseRuntime:
             )
             return False
         try:
+            harness.cleanup(session)
             self.store.clear(expected_session_id=session.session_id)
             self.store.clear_stop(session.session_id)
-            harness.cleanup(session)
         except OSError as exc:
             self._error(f"cannot clear stale session state: {exc}")
             return False
@@ -444,9 +455,9 @@ class CloakBrowseRuntime:
                 errors.append(f"cannot preserve orphaned session state: {exc}")
         else:
             try:
+                harness.cleanup(session)
                 self.store.clear(expected_session_id=session.session_id)
                 self.store.clear_stop(session.session_id)
-                harness.cleanup(session)
             except OSError as exc:
                 errors.append(f"session cleanup failed: {exc}")
         if snapshot.listener and snapshot.owned is False:
@@ -499,9 +510,9 @@ class CloakBrowseRuntime:
             )
             return 1
         try:
+            harness.cleanup(session)
             self.store.clear(expected_session_id=session.session_id)
             self.store.clear_stop(session.session_id)
-            harness.cleanup(session)
         except OSError as exc:
             self._error(f"cannot clear session state: {exc}")
             return 1
