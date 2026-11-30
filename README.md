@@ -34,8 +34,7 @@ Needs Node 22.18+, pnpm and bun.
 
 ```bash
 pnpm install
-pnpm --filter @cloak/web build
-pnpm --filter @cloak/cli build          # writes packages/cli/dist/cloak
+pnpm build          # builds the web UI and writes the CLI binary to packages/cli/dist/cloak
 ```
 
 Configuration lives outside the repo in `~/.config/cloak/`:
