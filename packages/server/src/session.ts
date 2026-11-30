@@ -327,6 +327,7 @@ export class Session extends EventEmitter<SessionEvents> {
       const url = frame.url();
       if (url !== "about:blank" && this.urls.at(-1) !== url) {
         this.urls.push(url);
+        if (page === this.page) this.log("navigation", url);
         if (this.state === "running" && this.stopping === undefined) this.writeManifest("recording");
       }
       if (page === this.page) this.emit("changed");

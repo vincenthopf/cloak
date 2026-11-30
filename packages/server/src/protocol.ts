@@ -78,7 +78,7 @@ export type HealthRecord = z.infer<typeof healthRecord>;
 
 export const errorBody = z.object({ error: z.object({ reason: z.string(), message: z.string() }) });
 
-export const logEntry = z.object({ at: z.string(), kind: z.enum(["event", "run", "control", "state"]), text: z.string() });
+export const logEntry = z.object({ at: z.string(), kind: z.enum(["event", "run", "control", "state", "navigation"]), text: z.string() });
 export type LogEntry = z.infer<typeof logEntry>;
 
 export const liveServerMessage = z.discriminatedUnion("type", [
