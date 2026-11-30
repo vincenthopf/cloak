@@ -99,6 +99,8 @@ export function vaultView(): View {
     pending.replaceChildren(...approvals.map(approvalRow));
   };
 
+  const auditOk = (outcome: string) => outcome === "ok" || outcome.startsWith("ok,") || ["created", "updated", "confirmed", "approved", "unchanged"].includes(outcome);
+
   const renderAudit = (entries: VaultAuditEntry[]) => {
     if (entries.length === 0) {
       audit.replaceChildren(h("li", { class: "muted" }, h("span", {}, ""), h("span", {}, "No vault activity yet.")));
@@ -108,7 +110,7 @@ export function vaultView(): View {
       ...entries.map((entry) =>
         h(
           "li",
-          { class: entry.outcome === "ok" || entry.outcome === "created" || entry.outcome === "updated" || entry.outcome === "confirmed" ? "" : "audit-flag" },
+          { class: auditOk(entry.outcome) ? "" : "audit-flag" },
           h("time", { class: "mono", datetime: entry.at, title: entry.at }, clock(entry.at)),
           h(
             "span",
