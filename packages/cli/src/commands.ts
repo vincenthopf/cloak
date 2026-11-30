@@ -547,7 +547,18 @@ Examples
       const raw = stringFlag(parsed, "session");
       const session = raw === undefined ? undefined : sessionId(raw, "--session");
       const query = new URLSearchParams({ limit: String(max + 1), ...(session === undefined ? {} : { session }) });
-      const { entries } = await new Client().json("GET", `/api/vault/audit?${query.toString()}`, vaultAuditList);
+      const client = new Client();
+      const first = await client.json("GET", `/api/vault/audit?${query.toString()}`, vaultAuditList);
+      let entries = first.entries;
+      let total = entries.length;
+      let beyond = false;
+      if (entries.length === max + 1) {
+        const allQuery = new URLSearchParams({ limit: "1000", ...(session === undefined ? {} : { session }) });
+        const all = await client.json("GET", `/api/vault/audit?${allQuery.toString()}`, vaultAuditList);
+        entries = all.entries;
+        total = all.entries.length;
+        beyond = all.entries.length === 1000;
+      }
       const shown = entries.slice(0, max);
       if (parsed.json.enabled) {
         emitJson(parsed, shown, ["at", "session", "op", "title", "site", "outcome"]);
@@ -558,7 +569,8 @@ Examples
         return 0;
       }
       writeOut(table(["at", "op", "title", "outcome"], shown.map((entry) => [entry.at.replace(/\.\d+Z$/, "Z"), entry.op, entry.title ?? entry.site ?? "", entry.outcome])));
-      writeOut(entries.length > shown.length ? `${shown.length} of ${shown.length + 1}+ | --limit, --session` : `${shown.length} of ${entries.length}`);
+      const flags = [...(total > shown.length ? ["--limit"] : []), ...(session === undefined ? [] : ["--session"])].join(", ");
+      writeOut(`${shown.length} of ${total}${beyond ? "+" : ""}${flags === "" ? "" : ` | ${flags}`}`);
       return 0;
     },
   },
