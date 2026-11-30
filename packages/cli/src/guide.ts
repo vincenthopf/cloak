@@ -21,6 +21,8 @@ Globals
   tabs        all open pages in this session; switch with page = tabs[N]
   snapshot(page, { interactive, ref, selector, maxDepth })
               reads the page as an aria tree with [ref=eN] markers
+  vault       website logins by reference: logins, fill, totp, generate,
+              fillGenerated, save, status
   console     log, info, warn, error
 
 Reading a page
@@ -46,6 +48,23 @@ Events
   session's artifacts. Dialogs are dismissed and reported.
   "[event] user took over and handed back" means a human used the live view:
   take a new snapshot before acting.
+
+Vault
+  const logins = await vault.logins(page)       refs and metadata for this site
+  await vault.fill(page, logins[0].ref)         fill the detected login fields
+  await vault.fill(page, ref, { username: 'e12', password: 'e14' })
+  await vault.totp(page, ref, 'e20')            fill a one-time code
+  const generatedRef = await vault.generate({ length: 24 })
+  await vault.fillGenerated(page, 'e31', generatedRef)
+  await vault.save(page, { title: 'Example', username: 'agents-bot', generatedRef })
+  await vault.status()
+
+  Never ask for, print or handle credential values. Work with refs only.
+  Website logins go through vault.save. API keys and other program-readable
+  secrets belong in Infisical, not the website vault. Approval requests print
+  a fingerprint phrase in an [event] line; the same phrase appears in the
+  Bitwarden app (Agents account). Items marked ask are approved or denied in
+  the cloak web UI. Filled values appear as [secret] in snapshots and output.
 
 Rules
   An action is not confirmed until a fresh snapshot or diff shows it.

@@ -55,6 +55,12 @@ const configSchema = z
         thumbnailFps: z.number().min(0.2).max(10).default(2),
       })
       .prefault({}),
+    vault: z
+      .object({
+        socketPath: z.string().optional(),
+        requestTimeoutSeconds: z.number().min(1).max(120).default(20),
+      })
+      .prefault({}),
   })
   .strict();
 
@@ -72,6 +78,7 @@ export function loadConfig(): { config: Config; source: string } {
   config.tokensFile = expandHome(config.tokensFile);
   config.artifactsDir = expandHome(config.artifactsDir);
   if (config.browser.binaryPath !== undefined) config.browser.binaryPath = expandHome(config.browser.binaryPath);
+  if (config.vault.socketPath !== undefined) config.vault.socketPath = expandHome(config.vault.socketPath);
   return { config, source: fs.existsSync(file) ? file : `${file} (missing, using defaults)` };
 }
 

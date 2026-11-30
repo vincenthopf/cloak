@@ -7,6 +7,7 @@ import { availableMemoryMb } from "./memory.ts";
 import type { CreateSessionBody } from "./protocol.ts";
 import type { Recordings } from "./recordings.ts";
 import { Session } from "./session.ts";
+import type { VaultService } from "./vault.ts";
 
 export class Sessions {
   private readonly sessions = new Map<string, Session>();
@@ -16,10 +17,12 @@ export class Sessions {
 
   private readonly config: Config;
   private readonly recordings: Recordings;
+  private readonly vault: VaultService;
 
-  constructor(config: Config, recordings: Recordings) {
+  constructor(config: Config, recordings: Recordings, vault: VaultService) {
     this.config = config;
     this.recordings = recordings;
+    this.vault = vault;
     this.browser = new BrowserHost(
       { binaryPath: config.browser.binaryPath, headless: config.browser.headless, recycleAfter: config.browser.recycleAfterSessions },
       (reason) => {
@@ -143,6 +146,8 @@ export class Sessions {
           textChars: this.config.snapshot.textChars,
         },
         liveUrl: `${publicUrl(this.config)}/#/sessions/${id}`,
+        vault: this.vault,
+        vaultUrl: `${publicUrl(this.config)}/#/vault`,
       });
       this.sessions.set(id, session);
       return session;

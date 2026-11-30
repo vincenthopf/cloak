@@ -76,12 +76,15 @@ export class Output {
   private dropped = 0;
 
   private readonly limit: number;
+  private readonly redact: (text: string) => string;
 
-  constructor(limit: number) {
+  constructor(limit: number, redact: (text: string) => string) {
     this.limit = limit;
+    this.redact = redact;
   }
 
-  write(text: string): void {
+  write(raw: string): void {
+    const text = this.redact(raw);
     const size = Buffer.byteLength(text);
     if (this.bytes + size <= this.limit) {
       this.chunks.push(text);
@@ -119,6 +122,7 @@ export function format(value: unknown): string {
 export type Sandbox = {
   context: vm.Context;
   setOutput(output: Output | undefined): void;
+  write(line: string): boolean;
 };
 
 export function createSandbox(name: string, globals: Record<string, unknown>, tabs: () => unknown[], late: (line: string) => void): Sandbox {
@@ -136,6 +140,11 @@ export function createSandbox(name: string, globals: Record<string, unknown>, ta
     context,
     setOutput(output) {
       current = output;
+    },
+    write(line) {
+      if (current === undefined) return false;
+      current.line(line);
+      return true;
     },
   };
 }

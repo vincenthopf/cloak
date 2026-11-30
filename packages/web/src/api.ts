@@ -1,4 +1,15 @@
-import { errorBody, manifest, recordingList, sessionList, sessionRecord } from "@cloak/server/protocol";
+import {
+  errorBody,
+  manifest,
+  recordingList,
+  sessionList,
+  sessionRecord,
+  vaultApprovalList,
+  vaultAuditList,
+  vaultConfirmResult,
+  vaultLockResult,
+  vaultStatusRecord,
+} from "@cloak/server/protocol";
 import { z } from "zod";
 
 async function call<T>(method: string, path: string, schema: z.ZodType<T>, body?: unknown): Promise<T> {
@@ -27,6 +38,11 @@ export const api = {
   stopSession: (id: string) => call("POST", `/api/sessions/${id}/stop`, z.object({ outcome: z.string(), session: sessionRecord })),
   recordings: () => call("GET", "/api/recordings", recordingList).then((value) => value.recordings),
   recording: (id: string) => call("GET", `/api/recordings/${id}`, manifest),
+  vaultStatus: () => call("GET", "/api/vault/status", vaultStatusRecord),
+  vaultApprovals: () => call("GET", "/api/vault/approvals", vaultApprovalList).then((value) => value.approvals),
+  vaultAudit: () => call("GET", "/api/vault/audit?limit=50", vaultAuditList).then((value) => value.entries),
+  confirmAsk: (id: string, approve: boolean) => call("POST", `/api/vault/approvals/${id}/confirm`, vaultConfirmResult, { approve }),
+  lockVault: () => call("POST", "/api/vault/lock", vaultLockResult),
 };
 
 export function fileUrl(id: string, name: string, download = false): string {
