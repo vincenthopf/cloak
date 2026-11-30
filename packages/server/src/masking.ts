@@ -5,7 +5,7 @@ import type { ElementHandle, Frame, Page } from "playwright-core";
 
 export const secretMark = "[secret]";
 
-const minimumLength = 3;
+const minimumLength = 1;
 
 function variants(value: string): string[] {
   const html = value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");

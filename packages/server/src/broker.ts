@@ -47,6 +47,7 @@ const responseSchemas = {
   save: z.union([z.object({ ref: z.string(), created: z.boolean() }), gate.pending, gate.refused]),
   "approvals.list": z.object({
     approvals: z.array(z.object({ requestId: z.string(), phrase: z.string(), createdAt: z.string(), session: z.string(), purpose: z.string() })),
+    asks: z.array(z.object({ ref: z.string(), title: z.string(), site: z.string(), session: z.string(), purpose: z.string(), createdAt: z.string() })),
   }),
   "ask.confirm": z.object({ ok: z.boolean() }),
   "audit.list": z.object({
@@ -116,7 +117,7 @@ export class BrokerClient {
     const socket = this.socketPath;
     if (!fs.existsSync(socket)) throw new VaultError("broker_not_running", `broker not running at ${socket}`);
     const id = `c_${crypto.randomBytes(6).toString("hex")}`;
-    const line = await this.exchange(socket, `${JSON.stringify({ ...extra, id, op, session: context.session, purpose: context.purpose })}\n`, op);
+    const line = await this.exchange(socket, `${JSON.stringify({ id, op, session: context.session, purpose: context.purpose, ...extra })}\n`, op);
     let raw: unknown;
     try {
       raw = JSON.parse(line);

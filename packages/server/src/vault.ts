@@ -49,7 +49,8 @@ export class VaultService {
   }
 
   async approvals(client: string): Promise<VaultApproval[]> {
-    const { approvals } = await this.broker.call("approvals.list", {}, service(`cloak vault approvals list by ${client}`)).catch(httpError);
+    const { approvals, asks } = await this.broker.call("approvals.list", {}, service(`cloak vault approvals list by ${client}`)).catch(httpError);
+    this.reconcileAsks(asks);
     const unlocks: VaultApproval[] = approvals.map((approval) => ({
       id: approval.requestId,
       kind: "unlock",
@@ -65,7 +66,7 @@ export class VaultService {
 
   async audit(client: string, session: string | undefined, limit: number): Promise<VaultAuditEntry[]> {
     const { entries } = await this.broker
-      .call("audit.list", { ...(session === undefined ? {} : { session }), limit }, service(`cloak vault audit list by ${client}`))
+      .call("audit.list", { session: session ?? "", limit }, service(`cloak vault audit list by ${client}`))
       .catch(httpError);
     return entries.map((entry) => ({ ...entry, ref: entry.ref ?? null, title: entry.title ?? null, site: entry.site ?? null }));
   }
@@ -114,7 +115,33 @@ export class VaultService {
   }
 
   dropSession(session: string): void {
-    for (const [id, ask] of this.asks) if (ask.session === session) this.asks.delete(id);
+    for (const [id, ask] of this.asks) {
+      if (ask.session !== session) continue;
+      this.asks.delete(id);
+      for (const waiter of ask.waiters.splice(0)) waiter(false);
+    }
+  }
+
+  private reconcileAsks(records: BrokerResponse<"approvals.list">["asks"]): void {
+    const keyOf = (session: string, ref: string) => `${session}\n${ref}`;
+    const live = new Set(records.map((record) => keyOf(record.session, record.ref)));
+    for (const [id, ask] of this.asks) {
+      if (live.has(keyOf(ask.session, ask.ref))) continue;
+      this.asks.delete(id);
+      for (const waiter of ask.waiters.splice(0)) waiter(true);
+    }
+    for (const record of records) {
+      const existing = [...this.asks.values()].find((ask) => ask.session === record.session && ask.ref === record.ref);
+      if (existing !== undefined) {
+        existing.title = record.title;
+        existing.site = record.site;
+        existing.purpose = record.purpose;
+        existing.createdAt = record.createdAt;
+        continue;
+      }
+      const id = `ask_${crypto.randomBytes(5).toString("hex")}`;
+      this.asks.set(id, { ...record, id, waiters: [] });
+    }
   }
 
   private askRecord(ask: Ask): VaultApproval {
@@ -137,7 +164,7 @@ const fieldRef = z.string().regex(/^(f\d+)?e\d+$/, "field refs look like e12 or 
 const loginRef = z.string().min(1).max(200);
 const fillFields = z.object({ username: fieldRef.optional(), password: fieldRef.optional() }).strict();
 const generateOptions = z
-  .object({ kind: z.enum(["password", "passphrase"]).default("password"), length: z.number().int().min(8).max(128).optional(), words: z.number().int().min(3).max(20).optional() })
+  .object({ kind: z.enum(["password", "passphrase"]).default("password"), length: z.number().int().min(12).max(128).optional(), words: z.number().int().min(3).max(20).optional() })
   .strict();
 const saveOptions = z
   .object({

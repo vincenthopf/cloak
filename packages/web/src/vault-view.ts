@@ -22,7 +22,7 @@ export function vaultView(): View {
   const audit = h("ol", { class: "log audit" });
   const notice = h("div");
   const lockButton = h("button", { class: "button", type: "button" }, "Lock now");
-  let pendingKey = "";
+  let pendingKey: string | undefined;
   const busy = new Set<string>();
 
   const renderState = (status: VaultStatusRecord) => {
