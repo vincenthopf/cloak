@@ -5,13 +5,15 @@ import { LiveView } from "./live-view.ts";
 import { Recordings } from "./recordings.ts";
 import { Sessions } from "./sessions.ts";
 import { createServer } from "./http.ts";
+import { VaultService } from "./vault.ts";
 
 const version = "2.0.0-dev";
 
 const { config, source } = loadConfig();
 const auth = new Auth(config.tokensFile);
 const recordings = new Recordings(config.artifactsDir);
-const sessions = new Sessions(config, recordings);
+const vault = new VaultService(config.vault.socketPath, config.vault.requestTimeoutSeconds * 1000);
+const sessions = new Sessions(config, recordings, vault);
 const viewport = config.sessions.defaultViewport;
 const liveView = new LiveView({
   full: { maxWidth: 1920, maxHeight: 1200, quality: config.liveView.quality, intervalMs: 1000 / config.liveView.fps },
@@ -24,13 +26,14 @@ const liveView = new LiveView({
 });
 const webDir = path.resolve(import.meta.dirname, "../../web/dist");
 
-const server = createServer({ config, auth, sessions, recordings, liveView, webDir, version });
+const server = createServer({ config, auth, sessions, recordings, liveView, vault, webDir, version });
 
 server.listen(config.listen.port, config.listen.host, () => {
   console.error(`cloakd ${version} listening on ${config.listen.host}:${config.listen.port}`);
   console.error(`config: ${source}`);
   console.error(`tokens: ${config.tokensFile} (${auth.count} clients)`);
   console.error(`artifacts: ${config.artifactsDir}`);
+  console.error(`vault broker: ${vault.broker.socketPath}`);
   console.error(`web ui: ${publicUrl(config)}/`);
 });
 

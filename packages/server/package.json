@@ -13,6 +13,7 @@
     "acorn": "^8.19.0",
     "cloakbrowser": "0.7.3",
     "diff": "^9.0.0",
+    "fflate": "^0.8.3",
     "playwright-core": "1.65.1",
     "ws": "^8.23.1",
     "zod": "^4.6.7"

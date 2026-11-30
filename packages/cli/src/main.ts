@@ -24,25 +24,27 @@ function helpText(command: Command): string {
   return [`cloak ${command.path.join(" ")} ${command.args}`.trim(), "", command.help].join("\n");
 }
 
+function startsWith(command: Command, argv: string[], length: number): boolean {
+  return command.path.length >= length && command.path.slice(0, length).every((part, index) => argv[index] === part);
+}
+
 function findCommand(argv: string[]): { command: Command; rest: string[] } {
-  const [first, second] = argv;
-  const groups = [...new Set(commands.map((command) => command.path[0] ?? ""))];
-  const top = commands.find((command) => command.path.length === 1 && command.path[0] === first);
-  if (top !== undefined) return { command: top, rest: argv.slice(1) };
-  if (first === undefined || !groups.includes(first)) {
-    const match = closest(first ?? "", groups);
-    throw new CliError(2, "unknown_command", `unknown command ${first ?? ""}${match === undefined ? "" : ` | closest: ${match}`}`, match === undefined ? {} : { data: { closest: match } });
+  let depth = 0;
+  while (commands.some((command) => command.path.length > depth && startsWith(command, argv, depth + 1))) {
+    depth += 1;
+    const exact = commands.find((command) => command.path.length === depth && startsWith(command, argv, depth));
+    if (exact !== undefined) return { command: exact, rest: argv.slice(depth) };
   }
-  const verbs = commands.filter((command) => command.path[0] === first).map((command) => command.path[1] ?? "");
-  const nested = commands.find((command) => command.path[0] === first && command.path[1] === second);
-  if (nested === undefined) {
-    if (second === undefined || second === "--help" || second === "-h") {
-      throw new CliError(2, "missing_command", `${first} needs a verb: ${verbs.join(", ")}`);
-    }
-    const match = closest(second, verbs);
-    throw new CliError(2, "unknown_command", `unknown command ${first} ${second}${match === undefined ? "" : ` | closest: ${first} ${match}`}`, match === undefined ? {} : { data: { closest: `${first} ${match}` } });
+  const typed = argv.slice(0, depth).join(" ");
+  const options = [...new Set(commands.filter((command) => command.path.length > depth && startsWith(command, argv, depth)).map((command) => command.path[depth] ?? ""))];
+  const next = argv[depth];
+  if (depth > 0 && (next === undefined || next === "--help" || next === "-h")) {
+    throw new CliError(2, "missing_command", `${typed} needs one of: ${options.join(", ")}`);
   }
-  return { command: nested, rest: argv.slice(2) };
+  const match = closest(next ?? "", options);
+  const full = depth === 0 ? (next ?? "") : `${typed} ${next ?? ""}`;
+  const suggestion = match === undefined ? undefined : depth === 0 ? match : `${typed} ${match}`;
+  throw new CliError(2, "unknown_command", `unknown command ${full}${suggestion === undefined ? "" : ` | closest: ${suggestion}`}`, suggestion === undefined ? {} : { data: { closest: suggestion } });
 }
 
 async function main(argv: string[]): Promise<number> {

@@ -113,13 +113,41 @@ function unifiedDiff(previous: string, current: string): string {
 
 export type SnapshotLimits = { maxChars: number; textChars: number };
 
+export type SnapshotPrivacy = {
+  secretRefs(page: Page, refs: string[]): Promise<Set<string>>;
+  redact(text: string): string;
+  mark: string;
+};
+
+const fieldRoles = new Set(["textbox", "searchbox", "combobox", "spinbutton"]);
+
+async function maskFields(page: Page, lines: string[], privacy: SnapshotPrivacy): Promise<string[]> {
+  const candidates = new Map<number, { line: Line; ref: string }>();
+  lines.forEach((text, index) => {
+    const line = parseLine(text);
+    const ref = line === undefined ? undefined : /\[ref=((?:f\d+)?e\d+)\]/.exec(line.attrs)?.[1];
+    if (line !== undefined && ref !== undefined && fieldRoles.has(line.role)) candidates.set(index, { line, ref });
+  });
+  if (candidates.size === 0) return lines;
+  const secret = await privacy.secretRefs(page, [...candidates.values()].map((candidate) => candidate.ref));
+  if (secret.size === 0) return lines;
+  return lines.map((text, index) => {
+    const candidate = candidates.get(index);
+    if (candidate === undefined || !secret.has(candidate.ref)) return text;
+    const { indent, role, name, attrs } = candidate.line;
+    return `${indent}- ${role}${name === undefined ? "" : ` "${name}"`}${attrs}: ${privacy.mark}`;
+  });
+}
+
 export class Snapshotter {
   private readonly previous = new WeakMap<Page, Map<string, string>>();
 
   private readonly limits: SnapshotLimits;
+  private readonly privacy: SnapshotPrivacy;
 
-  constructor(limits: SnapshotLimits) {
+  constructor(limits: SnapshotLimits, privacy: SnapshotPrivacy) {
     this.limits = limits;
+    this.privacy = privacy;
   }
 
   async take(page: Page, options: SnapshotOptions): Promise<Snapshot> {
@@ -131,10 +159,11 @@ export class Snapshotter {
           ? page.locator(options.selector)
           : undefined;
     const raw = target === undefined ? await page.ariaSnapshot({ mode: "ai", ...depth }) : await target.ariaSnapshot({ mode: "ai", ...depth });
-    let lines = raw.split("\n").map((line) => clipLine(line, this.limits.textChars));
+    let lines = await maskFields(page, raw.split("\n"), this.privacy);
+    lines = lines.map((line) => clipLine(this.privacy.redact(line), this.limits.textChars));
     if (options.interactive === true) lines = interactiveOnly(lines);
     const header = target === undefined ? [`url: ${page.url()}`, `title: ${await page.title()}`] : [];
-    const tree = [...header, ...lines].join("\n");
+    const tree = this.privacy.redact([...header, ...lines].join("\n"));
     const scope = `${options.ref ?? ""}|${options.selector ?? ""}|${options.interactive === true}|${options.maxDepth ?? ""}`;
     let scopes = this.previous.get(page);
     if (scopes === undefined) {

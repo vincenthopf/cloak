@@ -30,7 +30,7 @@ export const createSessionBody = z
   .strict();
 export type CreateSessionBody = z.infer<typeof createSessionBody>;
 
-export const runBody = z.object({ code: z.string().min(1).max(262144) }).strict();
+export const runBody = z.object({ code: z.string().min(1).max(262144), purpose: z.string().min(1).max(500).optional() }).strict();
 
 export const runLine = z.discriminatedUnion("type", [
   z.object({ type: z.literal("status"), message: z.string() }),
@@ -104,3 +104,59 @@ export const liveClientMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("key"), kind: z.enum(["down", "up"]), key: z.string().min(1).max(32) }),
 ]);
 export type LiveClientMessage = z.infer<typeof liveClientMessage>;
+
+export const vaultStatusRecord = z.object({
+  socket: z.string(),
+  locked: z.boolean(),
+  windowEndsAt: z.string().nullable(),
+  pending: z.object({ requestId: z.string(), phrase: z.string(), createdAt: z.string() }).nullable(),
+  account: z.string(),
+  server: z.string(),
+});
+export type VaultStatusRecord = z.infer<typeof vaultStatusRecord>;
+
+export const vaultApproval = z.object({
+  id: z.string(),
+  kind: z.enum(["unlock", "ask"]),
+  session: z.string(),
+  purpose: z.string(),
+  phrase: z.string().nullable(),
+  title: z.string().nullable(),
+  site: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type VaultApproval = z.infer<typeof vaultApproval>;
+
+export const vaultApprovalList = z.object({ approvals: z.array(vaultApproval) });
+
+export const vaultAuditEntry = z.object({
+  at: z.string(),
+  session: z.string(),
+  purpose: z.string(),
+  op: z.string(),
+  ref: z.string().nullable(),
+  title: z.string().nullable(),
+  site: z.string().nullable(),
+  outcome: z.string(),
+});
+export type VaultAuditEntry = z.infer<typeof vaultAuditEntry>;
+
+export const vaultAuditList = z.object({ entries: z.array(vaultAuditEntry) });
+
+export const vaultItem = z.object({
+  ref: z.string(),
+  title: z.string(),
+  username: z.string(),
+  policy: z.enum(["session", "ask", "never"]),
+  hasTotp: z.boolean(),
+  uris: z.array(z.string()),
+});
+export type VaultItem = z.infer<typeof vaultItem>;
+
+export const vaultItemList = z.union([z.object({ items: z.array(vaultItem) }), z.object({ pending: z.object({ requestId: z.string(), phrase: z.string() }) })]);
+
+export const vaultLockResult = z.object({ outcome: z.enum(["locked", "unchanged"]), status: vaultStatusRecord });
+
+export const vaultConfirmBody = z.object({ approve: z.boolean() }).strict();
+
+export const vaultConfirmResult = z.object({ outcome: z.enum(["approved", "denied"]), approval: vaultApproval });

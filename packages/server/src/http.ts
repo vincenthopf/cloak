@@ -8,9 +8,10 @@ import type { Config } from "./config.ts";
 import { ServiceError } from "./errors.ts";
 import type { LiveView } from "./live-view.ts";
 import { availableMemoryMb } from "./memory.ts";
-import { createSessionBody, runBody, type HealthRecord, type RunLine } from "./protocol.ts";
+import { createSessionBody, runBody, vaultConfirmBody, type HealthRecord, type RunLine } from "./protocol.ts";
 import type { Recordings } from "./recordings.ts";
 import type { Sessions } from "./sessions.ts";
+import type { VaultService } from "./vault.ts";
 
 export type HttpDeps = {
   config: Config;
@@ -18,6 +19,7 @@ export type HttpDeps = {
   sessions: Sessions;
   recordings: Recordings;
   liveView: LiveView;
+  vault: VaultService;
   webDir: string;
   version: string;
 };
@@ -105,7 +107,7 @@ function serveFile(context: Context, file: string, download: boolean): void {
 }
 
 export function createServer(deps: HttpDeps): http.Server {
-  const { auth, sessions, recordings, liveView, config } = deps;
+  const { auth, sessions, recordings, liveView, vault, config } = deps;
 
   const routes: Route[] = [
     {
@@ -169,7 +171,7 @@ export function createServer(deps: HttpDeps): http.Server {
         response.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
         const write = (line: RunLine) => response.write(`${JSON.stringify(line)}\n`);
         try {
-          const result = await session.run(body.code, (message) => write({ type: "status", message }));
+          const result = await session.run(body.code, (message) => write({ type: "status", message }), body.purpose);
           write({ type: "result", ...result });
         } catch (error) {
           if (!(error instanceof ServiceError)) throw error;
@@ -177,6 +179,45 @@ export function createServer(deps: HttpDeps): http.Server {
         }
         response.end();
       },
+    },
+    {
+      method: "GET",
+      pattern: /^\/api\/vault\/status$/,
+      handler: async ({ response, client }) => sendJson(response, 200, await vault.status(client)),
+    },
+    {
+      method: "GET",
+      pattern: /^\/api\/vault\/approvals$/,
+      handler: async ({ response, client }) => sendJson(response, 200, { approvals: await vault.approvals(client) }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/api\/vault\/approvals\/(ask_[a-z0-9]+)\/confirm$/,
+      handler: async ({ request, response, client }, [id]) => {
+        const body = await readJson(request, vaultConfirmBody);
+        sendJson(response, 200, await vault.confirm(id ?? "", body.approve, client));
+      },
+    },
+    {
+      method: "GET",
+      pattern: /^\/api\/vault\/audit$/,
+      handler: async ({ response, url, client }) => {
+        const session = url.searchParams.get("session") ?? undefined;
+        if (session !== undefined && !/^s_[a-z0-9]+$/.test(session)) throw new ServiceError(400, "invalid_value", `session ${session} is not a session id`);
+        const limit = Number(url.searchParams.get("limit") ?? "50");
+        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new ServiceError(400, "invalid_value", "limit is an integer from 1 to 1000");
+        sendJson(response, 200, { entries: await vault.audit(client, session, limit) });
+      },
+    },
+    {
+      method: "GET",
+      pattern: /^\/api\/vault\/items$/,
+      handler: async ({ response, client }) => sendJson(response, 200, await vault.items(client)),
+    },
+    {
+      method: "POST",
+      pattern: /^\/api\/vault\/lock$/,
+      handler: async ({ response, client }) => sendJson(response, 200, await vault.lock(client)),
     },
     {
       method: "GET",

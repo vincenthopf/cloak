@@ -3,11 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import type { BrowserContext, Dialog, Download, Page, Video } from "playwright-core";
 import { ServiceError } from "./errors.ts";
+import { Membrane, scrubArchive, Secrets, secretMark } from "./masking.ts";
 import type { LiveClientMessage, LogEntry, Manifest, SessionRecord } from "./protocol.ts";
 import type { Recordings } from "./recordings.ts";
 import { createSandbox, execute, Output, type Sandbox } from "./runner.ts";
 import { snapshotOptionsSchema, Snapshotter } from "./snapshot.ts";
 import type { Viewport } from "./config.ts";
+import { createVault, type VaultService } from "./vault.ts";
 
 export type SessionLimits = {
   runTimeoutMs: number;
@@ -26,6 +28,8 @@ export type SessionInit = {
   recordings: Recordings;
   limits: SessionLimits;
   liveUrl: string;
+  vault: VaultService;
+  vaultUrl: string;
 };
 
 type RunOutcome = { ok: boolean; output: string; error: string | null; durationMs: number };
@@ -55,6 +59,12 @@ export class Session extends EventEmitter<SessionEvents> {
   private videos: Video[] = [];
   private queue: Promise<unknown> = Promise.resolve();
   private inputQueue: Promise<unknown> = Promise.resolve();
+  private runStatus: ((message: string) => void) | undefined;
+  private runDeadline = 0;
+  private purpose = "not given";
+  private readonly secrets = new Secrets();
+  private readonly membrane = new Membrane(this.secrets);
+  private readonly vault: VaultService;
   private readonly sandbox: Sandbox;
   private readonly snapshotter: Snapshotter;
   private readonly manifestBase: Omit<Manifest, "endedAt" | "outcome" | "urls" | "files">;
@@ -68,12 +78,16 @@ export class Session extends EventEmitter<SessionEvents> {
     this.recordings = init.recordings;
     this.limits = init.limits;
     this.liveUrl = init.liveUrl;
+    this.vault = init.vault;
     this.id = init.id;
     this.context = init.context;
     this.viewport = init.viewport;
     this.record = init.record;
     this.page = page;
-    this.snapshotter = new Snapshotter({ maxChars: init.limits.snapshotChars, textChars: init.limits.textChars });
+    this.snapshotter = new Snapshotter(
+      { maxChars: init.limits.snapshotChars, textChars: init.limits.textChars },
+      { secretRefs: (target, refs) => this.secretRefs(target, refs), redact: (text) => this.secrets.redact(text), mark: secretMark },
+    );
     this.manifestBase = {
       version: 1,
       sessionId: init.id,
@@ -83,10 +97,20 @@ export class Session extends EventEmitter<SessionEvents> {
       record: init.record,
       startedAt: this.createdAt.toISOString(),
     };
+    const vault = createVault(init.vault, {
+      id: init.id,
+      vaultUrl: init.vaultUrl,
+      secrets: this.secrets,
+      page: (value) => this.tab(value, "vault"),
+      event: (text) => this.inlineEvent(text),
+      status: (text) => this.runStatus?.(text),
+      deadline: () => this.runDeadline,
+      purpose: () => this.purpose,
+    });
     this.sandbox = createSandbox(
       `session ${init.id}`,
-      { page, snapshot: (target: unknown, options: unknown) => this.snapshot(target, options) },
-      () => this.context.pages(),
+      { page: this.membrane.wrap(page), snapshot: (target: unknown, options: unknown) => this.snapshot(target, options), vault },
+      () => this.context.pages().map((tab) => this.membrane.wrap(tab)),
       (line) => this.late.push(line),
     );
   }
@@ -118,8 +142,8 @@ export class Session extends EventEmitter<SessionEvents> {
       stoppedAt: this.stoppedAt?.toISOString() ?? null,
       viewport: this.viewport,
       record: this.record,
-      url: this.state === "running" ? this.page.url() : (this.urls.at(-1) ?? ""),
-      title: this.title,
+      url: this.secrets.redact(this.state === "running" ? this.page.url() : (this.urls.at(-1) ?? "")),
+      title: this.secrets.redact(this.title),
       tabs: this.state === "running" ? this.context.pages().length : 0,
       control: this.control === undefined ? null : { holder: this.control.holder, since: this.control.since.toISOString() },
       liveUrl: this.liveUrl,
@@ -127,8 +151,8 @@ export class Session extends EventEmitter<SessionEvents> {
     };
   }
 
-  run(code: string, status: (message: string) => void): Promise<RunOutcome> {
-    const job = this.queue.then(() => this.runNow(code, status));
+  run(code: string, status: (message: string) => void, purpose: string | undefined): Promise<RunOutcome> {
+    const job = this.queue.then(() => this.runNow(code, status, purpose));
     this.queue = job.catch(() => undefined);
     return job;
   }
@@ -174,9 +198,15 @@ export class Session extends EventEmitter<SessionEvents> {
   private async finish(outcome: "stopped" | "failed", reason: string | undefined): Promise<void> {
     if (this.state !== "running") return;
     if (outcome === "stopped") {
-      if (this.record) await this.context.tracing.stop({ path: path.join(this.recordings.dir(this.id), "trace.zip") });
+      if (this.record) {
+        const trace = path.join(this.recordings.dir(this.id), "trace.zip");
+        await this.context.tracing.stop({ path: trace });
+        const scrubbed = scrubArchive(trace, this.secrets);
+        if (scrubbed > 0) this.log("state", `masked vault values in ${scrubbed} trace entries`);
+      }
       await this.context.close();
     }
+    this.vault.dropSession(this.id);
     this.state = outcome;
     this.failure = reason;
     this.stoppedAt = new Date();
@@ -212,7 +242,7 @@ export class Session extends EventEmitter<SessionEvents> {
     }
   }
 
-  private async runNow(code: string, status: (message: string) => void): Promise<RunOutcome> {
+  private async runNow(code: string, status: (message: string) => void, purpose: string | undefined): Promise<RunOutcome> {
     this.assertRunning();
     if (this.control !== undefined) {
       status(`waiting: a human has held control in the web UI since ${this.control.since.toISOString()}`);
@@ -220,17 +250,23 @@ export class Session extends EventEmitter<SessionEvents> {
       this.assertRunning();
     }
     const started = Date.now();
-    const output = new Output(this.limits.outputBytes);
+    if (purpose !== undefined) this.purpose = purpose;
+    this.runStatus = status;
+    this.runDeadline = started + this.limits.runTimeoutMs - 5000;
+    const output = new Output(this.limits.outputBytes, (text) => this.secrets.redact(text));
     for (const line of this.late.splice(0)) output.line(`[late output] ${line}`);
     for (const line of this.pending.splice(0)) output.line(line);
     this.log("run", "run started");
     const result = await execute(this.sandbox, code, output, this.limits.runTimeoutMs);
+    this.runStatus = undefined;
+    this.runDeadline = 0;
+    const error = result.error === null ? null : this.secrets.redact(result.error);
     this.adoptSandboxPage();
     for (const line of this.pending.splice(0)) output.line(line);
     const durationMs = Date.now() - started;
-    this.log("run", `run ${result.ok ? "finished" : "failed"} in ${(durationMs / 1000).toFixed(1)} s${result.error === null ? "" : `: ${result.error.split("\n")[0] ?? ""}`}`);
+    this.log("run", `run ${result.ok ? "finished" : "failed"} in ${(durationMs / 1000).toFixed(1)} s${error === null ? "" : `: ${error.split("\n")[0] ?? ""}`}`);
     this.refreshTitle(this.page);
-    return { ok: result.ok, output: output.text(), error: result.error, durationMs };
+    return { ok: result.ok, output: output.text(), error, durationMs };
   }
 
   private waitForHandback(): Promise<void> {
@@ -247,20 +283,42 @@ export class Session extends EventEmitter<SessionEvents> {
     });
   }
 
+  private tab(value: unknown, what: string): Page {
+    const raw = this.membrane.unwrap(value);
+    const page = this.context.pages().find((candidate) => candidate === raw);
+    if (page === undefined) throw new TypeError(`${what}(page, ...) needs a tab of this session as its first argument`);
+    return page;
+  }
+
+  private async secretRefs(page: Page, refs: string[]): Promise<Set<string>> {
+    const fields = await this.secrets.fieldsOf(page);
+    const found = new Set<string>();
+    if (fields.length === 0) return found;
+    for (const ref of refs) {
+      const handle = await page.getByRef(ref).elementHandle({ timeout: 1000 }).catch(() => null);
+      if (handle === null) continue;
+      const frame = await handle.ownerFrame();
+      const same = fields.filter((field) => field.frame === frame).map((field) => field.handle);
+      const tagged = same.length > 0 && (await handle.evaluate((element, list) => list.includes(element), same).catch(() => false));
+      await handle.dispose();
+      if (tagged) found.add(ref);
+    }
+    return found;
+  }
+
   private snapshot(target: unknown, options: unknown) {
-    const page = this.context.pages().find((candidate) => candidate === target);
-    if (page === undefined) throw new TypeError("snapshot(page, options) needs a tab of this session as its first argument");
+    const page = this.tab(target, "snapshot");
     const parsed = snapshotOptionsSchema.safeParse(options ?? {});
     if (!parsed.success) throw new TypeError(`snapshot options: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`);
     return this.snapshotter.take(page, parsed.data);
   }
 
   private adoptSandboxPage(): void {
-    const value: unknown = this.sandbox.context["page"];
+    const value = this.membrane.unwrap(this.sandbox.context["page"]);
     if (value === this.page) return;
     const page = this.context.pages().find((candidate) => candidate === value);
     if (page === undefined) {
-      this.sandbox.context["page"] = this.page;
+      this.sandbox.context["page"] = this.membrane.wrap(this.page);
       this.pending.push(`[event] page was set to something that is not an open tab; page is tabs[${this.tabIndex(this.page)}] again`);
       return;
     }
@@ -269,7 +327,7 @@ export class Session extends EventEmitter<SessionEvents> {
 
   private setActive(page: Page): void {
     this.page = page;
-    this.sandbox.context["page"] = page;
+    this.sandbox.context["page"] = this.membrane.wrap(page);
     this.refreshTitle(page);
     this.emit("page", page);
     this.emit("changed");
@@ -280,12 +338,18 @@ export class Session extends EventEmitter<SessionEvents> {
   }
 
   private event(line: string): void {
-    this.pending.push(`[event] ${line}`);
+    this.pending.push(`[event] ${this.secrets.redact(line)}`);
     this.log("event", line);
   }
 
+  private inlineEvent(text: string): void {
+    const line = `[event] ${this.secrets.redact(text)}`;
+    if (!this.sandbox.write(line)) this.pending.push(line);
+    this.log("event", text);
+  }
+
   private log(kind: LogEntry["kind"], text: string): void {
-    const entry = { at: new Date().toISOString(), kind, text };
+    const entry = { at: new Date().toISOString(), kind, text: this.secrets.redact(text) };
     this.entries.push(entry);
     if (this.entries.length > logLimit) this.entries.splice(0, this.entries.length - logLimit);
     this.emit("log", entry);
@@ -325,9 +389,10 @@ export class Session extends EventEmitter<SessionEvents> {
     page.on("framenavigated", (frame) => {
       if (frame !== page.mainFrame()) return;
       const url = frame.url();
-      if (url !== "about:blank" && this.urls.at(-1) !== url) {
-        this.urls.push(url);
-        if (page === this.page) this.log("navigation", url);
+      const shown = this.secrets.redact(url);
+      if (url !== "about:blank" && this.urls.at(-1) !== shown) {
+        this.urls.push(shown);
+        if (page === this.page) this.log("navigation", shown);
         if (this.state === "running" && this.stopping === undefined) this.writeManifest("recording");
       }
       if (page === this.page) this.emit("changed");

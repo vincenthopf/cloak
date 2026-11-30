@@ -6,8 +6,17 @@ import {
   runLine,
   sessionList,
   sessionRecord,
+  vaultApproval,
+  vaultApprovalList,
+  vaultAuditEntry,
+  vaultAuditList,
+  vaultItem,
+  vaultItemList,
+  vaultLockResult,
+  vaultStatusRecord,
   type Manifest,
   type SessionRecord,
+  type VaultStatusRecord,
 } from "@cloak/server/protocol";
 import { z } from "zod";
 import { boolFlag, stringFlag, type FlagSpec, type Parsed } from "./args.ts";
@@ -29,6 +38,19 @@ export type Command = {
 
 const sessionFields = Object.keys(sessionRecord.shape);
 const recordingFields = Object.keys(manifest.shape);
+const vaultStatusFields = Object.keys(vaultStatusRecord.shape);
+const approvalFields = Object.keys(vaultApproval.shape);
+const auditFields = Object.keys(vaultAuditEntry.shape);
+const itemFields = Object.keys(vaultItem.shape);
+const bitwardenHint = "approve in the Bitwarden app (Agents account)";
+
+function describeVault(status: VaultStatusRecord): string {
+  const lines = [status.locked ? "locked" : "unlocked", `account: ${status.account}`, `server: ${status.server}`];
+  if (status.windowEndsAt !== null) lines.push(`window ends: ${status.windowEndsAt}`);
+  if (status.pending !== null) lines.push(`pending: ${status.pending.phrase} since ${status.pending.createdAt} | ${bitwardenHint}`);
+  lines.push(`socket: ${status.socket}`);
+  return lines.join("\n");
+}
 
 function one(parsed: Parsed, name: string): string {
   const [value, ...extra] = parsed.positionals;
@@ -293,6 +315,7 @@ Output goes to stdout, the error (if any) to stderr. Exit 1 when the code throws
 Flags
   --session ID      session to run in (default: CLOAK_SESSION)
   --file PATH       read code from a file
+  --purpose TEXT    the task, sent with vault requests to the audit log; kept for later runs
   --json            print {"ok","output","error","durationMs"} as one line
 
 Environment
@@ -306,6 +329,7 @@ Examples
     flags: [
       { name: "session", kind: "string", value: "ID", summary: "session id" },
       { name: "file", kind: "string", value: "PATH", summary: "code file" },
+      { name: "purpose", kind: "string", value: "TEXT", summary: "task for the vault audit log" },
     ],
     jsonFields: ["ok", "output", "error", "durationMs"],
     coreFields: ["ok", "output", "error", "durationMs"],
@@ -315,7 +339,9 @@ Examples
       if (flag === undefined && env === undefined) throw usage("missing_flag", "missing --session ID (or set CLOAK_SESSION)");
       const id = flag === undefined ? sessionId(env ?? "", "CLOAK_SESSION") : sessionId(flag, "--session");
       const code = await readCode(parsed);
-      const response = await new Client().request("POST", `/api/sessions/${id}/runs`, { code });
+      const purpose = stringFlag(parsed, "purpose");
+      if (purpose !== undefined && (purpose.trim() === "" || purpose.length > 500)) throw usage("invalid_value", "--purpose is 1 to 500 characters");
+      const response = await new Client().request("POST", `/api/sessions/${id}/runs`, { code, ...(purpose === undefined ? {} : { purpose }) });
       if (response.body === null) throw new CliError(1, "bad_response", "cloakd sent an empty run response");
       const decoder = new TextDecoder();
       let buffer = "";
@@ -425,6 +451,181 @@ Examples
         ...(value.urls.length > 50 ? [`…(+${value.urls.length - 50} urls, --json urls)`] : []),
       ];
       writeOut(lines.join("\n"));
+      return 0;
+    },
+  },
+  {
+    path: ["vault", "status"],
+    args: "",
+    summary: "show whether the agent vault is locked",
+    help: `Prints the vault broker's state through cloakd: locked or unlocked, the Agents
+account, when the unlock window ends and any pending approval phrase. Never
+prints item values. Fails when the broker is not running.
+
+Flags
+  ${jsonFlagHelp}
+
+Examples
+  cloak vault status
+  cloak vault status --json locked,windowEndsAt`,
+    flags: [],
+    jsonFields: vaultStatusFields,
+    coreFields: ["locked", "windowEndsAt", "pending"],
+    run: async (parsed) => {
+      none(parsed);
+      const status = await new Client().json("GET", "/api/vault/status", vaultStatusRecord);
+      if (parsed.json.enabled) emitJson(parsed, status, ["locked", "windowEndsAt", "pending"]);
+      else writeOut(describeVault(status));
+      return 0;
+    },
+  },
+  {
+    path: ["vault", "approvals", "list"],
+    args: "[--limit N]",
+    summary: "list pending vault approvals",
+    help: `Lists what the vault is waiting for, newest first. "unlock" rows wait for
+approval in the Bitwarden app (Agents account); the phone shows the same phrase.
+"ask" rows wait for Approve or Deny in the cloak web UI. This command only reads.
+
+Flags
+  --limit N         rows to print, default 20
+  ${jsonFlagHelp}
+
+Examples
+  cloak vault approvals list
+  cloak vault approvals list --json kind,session,phrase`,
+    flags: [{ name: "limit", kind: "string", value: "N", summary: "rows to print" }],
+    jsonFields: approvalFields,
+    coreFields: ["id", "kind", "session", "phrase", "title"],
+    run: async (parsed) => {
+      none(parsed);
+      const max = limit(parsed, 20);
+      const client = new Client();
+      const { approvals } = await client.json("GET", "/api/vault/approvals", vaultApprovalList);
+      const shown = approvals.slice(0, max);
+      if (parsed.json.enabled) {
+        emitJson(parsed, shown, ["id", "kind", "session", "phrase", "title"]);
+        return 0;
+      }
+      if (approvals.length === 0) {
+        writeOut("0 of 0 | nothing pending");
+        return 0;
+      }
+      const detail = (approval: (typeof approvals)[number]) => approval.phrase ?? `${approval.title ?? ""} · ${approval.site ?? ""}`;
+      writeOut(table(["kind", "session", "detail", "age"], shown.map((approval) => [approval.kind, approval.session, detail(approval), age(approval.createdAt)])));
+      writeOut(`${shown.length} of ${approvals.length}${approvals.length > shown.length ? " | --limit" : ""}`);
+      if (approvals.some((approval) => approval.kind === "unlock")) writeErr(`next: ${bitwardenHint}`);
+      if (approvals.some((approval) => approval.kind === "ask")) writeErr(`next: approve or deny in the web UI ${client.resolved.url}/#/vault`);
+      return 0;
+    },
+  },
+  {
+    path: ["vault", "audit", "list"],
+    args: "[--session ID] [--limit N]",
+    summary: "list vault audit entries, newest first",
+    help: `Lists the broker's audit log: what each session asked for, for which item and
+site, and the outcome. Entries never contain values.
+
+Flags
+  --session ID      only this session
+  --limit N         rows to print, default 20
+  ${jsonFlagHelp}
+
+Examples
+  cloak vault audit list
+  cloak vault audit list --session s_1a2b3c4d5e --json at,op,title,site,outcome`,
+    flags: [
+      { name: "session", kind: "string", value: "ID", summary: "session id" },
+      { name: "limit", kind: "string", value: "N", summary: "rows to print" },
+    ],
+    jsonFields: auditFields,
+    coreFields: ["at", "session", "op", "title", "site", "outcome"],
+    run: async (parsed) => {
+      none(parsed);
+      const max = limit(parsed, 20);
+      if (max > 999) throw usage("invalid_value", "--limit is at most 999");
+      const raw = stringFlag(parsed, "session");
+      const session = raw === undefined ? undefined : sessionId(raw, "--session");
+      const query = new URLSearchParams({ limit: String(max + 1), ...(session === undefined ? {} : { session }) });
+      const { entries } = await new Client().json("GET", `/api/vault/audit?${query.toString()}`, vaultAuditList);
+      const shown = entries.slice(0, max);
+      if (parsed.json.enabled) {
+        emitJson(parsed, shown, ["at", "session", "op", "title", "site", "outcome"]);
+        return 0;
+      }
+      if (entries.length === 0) {
+        writeOut(`0 of 0 | ${session === undefined ? "no vault activity yet" : `--session ${session}`}`);
+        return 0;
+      }
+      writeOut(table(["at", "op", "title", "outcome"], shown.map((entry) => [entry.at.replace(/\.\d+Z$/, "Z"), entry.op, entry.title ?? entry.site ?? "", entry.outcome])));
+      writeOut(entries.length > shown.length ? `${shown.length} of ${shown.length + 1}+ | --limit, --session` : `${shown.length} of ${entries.length}`);
+      return 0;
+    },
+  },
+  {
+    path: ["vault", "items", "list"],
+    args: "[--limit N]",
+    summary: "list logins in the Agents collection",
+    help: `Lists the Agents collection's logins: ref, title, username and policy. Never
+prints passwords or codes. Titles are encrypted, so a locked vault asks for
+approval in the Bitwarden app first; this command then fails with the phrase
+and you run it again after approving.
+
+Policies: session (filled while the window is open), ask (needs Approve in the
+web UI on every fill), never (refused).
+
+Flags
+  --limit N         rows to print, default 50
+  ${jsonFlagHelp}
+
+Examples
+  cloak vault items list
+  cloak vault items list --json ref,title,uris`,
+    flags: [{ name: "limit", kind: "string", value: "N", summary: "rows to print" }],
+    jsonFields: itemFields,
+    coreFields: ["ref", "title", "username", "policy"],
+    run: async (parsed) => {
+      none(parsed);
+      const max = limit(parsed, 50);
+      const result = await new Client().json("GET", "/api/vault/items", vaultItemList);
+      if ("pending" in result) {
+        throw new CliError(1, "approval_pending", `vault is locked: approval requested · ${result.pending.phrase} | ${bitwardenHint}, then run this again`, { retryable: true, data: { phrase: result.pending.phrase } });
+      }
+      const shown = result.items.slice(0, max);
+      if (parsed.json.enabled) {
+        emitJson(parsed, shown, ["ref", "title", "username", "policy"]);
+        return 0;
+      }
+      if (result.items.length === 0) {
+        writeOut("0 of 0 | the Agents collection is empty");
+        return 0;
+      }
+      writeOut(table(["ref", "title", "username", "policy"], shown.map((item) => [item.ref, item.title, item.username, item.policy])));
+      writeOut(`${shown.length} of ${result.items.length}${result.items.length > shown.length ? " | --limit" : ""}`);
+      return 0;
+    },
+  },
+  {
+    path: ["vault", "lock"],
+    args: "",
+    summary: "lock the agent vault now",
+    help: `Ends the unlock window: the broker forgets the decrypted key and drops any
+pending approval. The next vault request needs a new approval in the Bitwarden
+app. Locking a locked vault prints "unchanged" and exits 0.
+
+Flags
+  ${jsonFlagHelp}
+
+Examples
+  cloak vault lock`,
+    flags: [],
+    jsonFields: ["outcome", ...vaultStatusFields],
+    coreFields: ["outcome", "locked"],
+    run: async (parsed) => {
+      none(parsed);
+      const result = await new Client().json("POST", "/api/vault/lock", vaultLockResult);
+      if (parsed.json.enabled) emitJson(parsed, { outcome: result.outcome, ...result.status }, ["outcome", "locked"]);
+      else writeOut(result.outcome === "locked" ? "locked" : "unchanged the vault is already locked");
       return 0;
     },
   },

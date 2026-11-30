@@ -589,6 +589,110 @@ input:focus-visible,
   font-size: 13px;
 }
 
+.vault-state {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.vault-lock {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  font-weight: 500;
+  margin-bottom: 12px;
+}
+
+.vault-lock::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: oklch(0.8 0 0);
+}
+
+.vault-lock.is-open::before {
+  background: oklch(0.62 0.14 150);
+}
+
+.approvals {
+  display: grid;
+  gap: 12px;
+}
+
+.approval {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.approval-meta {
+  font-size: 13px;
+}
+
+.phrase {
+  font-size: 28px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  margin: 10px 0 8px;
+  overflow-wrap: anywhere;
+}
+
+.approval-hint {
+  font-weight: 500;
+}
+
+.approval-purpose {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.ask-title {
+  font-size: 18px;
+  font-weight: 500;
+  margin: 8px 0 2px;
+}
+
+.ask-title .mono {
+  font-size: 13px;
+}
+
+.approval-actions {
+  margin-top: 14px;
+}
+
+.quiet {
+  padding: 4px 0;
+}
+
+.audit li > span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  align-items: baseline;
+}
+
+.audit-outcome {
+  color: var(--muted);
+}
+
+.audit-flag .audit-outcome {
+  color: oklch(0.5 0.13 65);
+}
+
+.audit-session {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.audit-session .mono {
+  font-size: 12px;
+}
+
 @media (max-width: 900px) {
   .session-layout {
     grid-template-columns: 1fr;
@@ -611,6 +715,10 @@ input:focus-visible,
 
   .page-head {
     flex-direction: column;
+  }
+
+  .phrase {
+    font-size: 24px;
   }
 
   .hide-narrow {
