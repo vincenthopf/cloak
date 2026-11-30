@@ -288,6 +288,8 @@ export function createServer(deps: HttpDeps): http.Server {
       socket.end(`HTTP/1.1 ${status} ${text}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
     };
     if (auth.identify(request) === undefined) return reject(401, "Unauthorized");
+    const origin = request.headers.origin;
+    if (origin !== undefined && URL.parse(origin)?.host !== request.headers.host) return reject(403, "Forbidden");
     if (match?.[1] === undefined) return reject(404, "Not Found");
     const profile = url.searchParams.get("profile") === "thumb" ? "thumb" : "full";
     const session = sessions.find(match[1]);

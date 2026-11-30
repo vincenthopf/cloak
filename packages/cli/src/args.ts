@@ -1,6 +1,6 @@
 import { usage } from "./errors.ts";
 
-export type FlagKind = "bool" | "string";
+type FlagKind = "bool" | "string";
 export type FlagSpec = { name: string; kind: FlagKind; value?: string; summary: string };
 
 export type Parsed = {
@@ -9,7 +9,7 @@ export type Parsed = {
   json: { enabled: boolean; fields: string[] | undefined };
 };
 
-export function distance(a: string, b: string): number {
+function distance(a: string, b: string): number {
   const row = Array.from({ length: b.length + 1 }, (_, index) => index);
   for (let i = 1; i <= a.length; i += 1) {
     let diagonal = row[0] ?? 0;

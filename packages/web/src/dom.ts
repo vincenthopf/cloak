@@ -1,11 +1,10 @@
 type Child = Node | string | null | undefined | false;
-type Attrs = Record<string, string | boolean | ((event: Event) => void)>;
+type Attrs = Record<string, string | boolean>;
 
 export function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Attrs = {}, ...children: Child[]): HTMLElementTagNameMap[K] {
   const element = document.createElement(tag);
   for (const [name, value] of Object.entries(attrs)) {
-    if (typeof value === "function") element.addEventListener(name.replace(/^on/, ""), value);
-    else if (value === true) element.setAttribute(name, "");
+    if (value === true) element.setAttribute(name, "");
     else if (value !== false) element.setAttribute(name, value);
   }
   for (const child of children) {

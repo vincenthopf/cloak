@@ -60,7 +60,6 @@ const configSchema = z
 
 export type Config = z.infer<typeof configSchema>;
 export type Viewport = z.infer<typeof viewportSchema>;
-export { viewportSchema };
 
 export function loadConfig(): { config: Config; source: string } {
   const file = process.env.CLOAKD_CONFIG ?? path.join(configDir, "cloakd.json");

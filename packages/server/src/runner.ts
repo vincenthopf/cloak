@@ -3,7 +3,7 @@ import vm from "node:vm";
 import { parse, type Node, type Pattern, type Statement, type ModuleDeclaration } from "acorn";
 import { Snapshot } from "./snapshot.ts";
 
-export class CodeError extends Error {
+class CodeError extends Error {
   override name = "CodeError";
 }
 
