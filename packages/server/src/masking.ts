@@ -18,7 +18,6 @@ type SecretField = { handle: ElementHandle; frame: Frame };
 export class Secrets {
   private readonly values = new Set<string>();
   private patterns: string[] = [];
-  private readonly generated = new Map<string, string>();
   private fields: SecretField[] = [];
 
   get empty(): boolean {
@@ -30,15 +29,6 @@ export class Secrets {
     this.values.add(value);
     const all = new Set([...this.patterns, ...variants(value)]);
     this.patterns = [...all].filter((pattern) => pattern.length >= minimumLength).sort((a, b) => b.length - a.length);
-  }
-
-  remember(generatedRef: string, value: string): void {
-    this.add(value);
-    this.generated.set(generatedRef, value);
-  }
-
-  recall(generatedRef: string): string | undefined {
-    return this.generated.get(generatedRef);
   }
 
   async tag(handle: ElementHandle): Promise<void> {

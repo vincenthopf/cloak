@@ -359,11 +359,7 @@ export function createVault(vault: VaultService, host: VaultHost) {
       const page = host.page(target);
       const chosen = parse(fieldRef, fieldRefValue, "vault.fillGenerated field ref");
       const generated = parse(loginRef, generatedRef, "vault.fillGenerated generatedRef");
-      let value = host.secrets.recall(generated);
-      if (value === undefined) {
-        value = (await call("generated.payload", { generatedRef: generated })).value;
-        host.secrets.remember(generated, value);
-      }
+      const value = (await call("generated.payload", { generatedRef: generated })).value;
       await type(await field(page, chosen), value, true);
       host.event(`vault: filled ${generated} into ${chosen} on ${site(page)}`);
       return { generatedRef: generated, filled: [chosen] };
@@ -375,8 +371,7 @@ export function createVault(vault: VaultService, host: VaultHost) {
       const title = chosen.title ?? site(page);
       let secret: { password: string } | { generatedRef: string } | Record<string, never> = {};
       if (chosen.generatedRef !== undefined) {
-        const typed = host.secrets.recall(chosen.generatedRef);
-        secret = typed === undefined ? { generatedRef: chosen.generatedRef } : { password: typed };
+        secret = { generatedRef: chosen.generatedRef };
       } else if (chosen.passwordField !== undefined) {
         const password = await (await field(page, chosen.passwordField)).inputValue();
         if (password === "") throw new VaultError("empty_field", `field ${chosen.passwordField} is empty; nothing to save as the password`);
