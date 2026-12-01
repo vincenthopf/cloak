@@ -1,0 +1,23 @@
+[Unit]
+Description=cloakd browser session daemon for AI agents
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/code/cloak
+Environment=PATH=%h/.local/bin:%h/.local/share/pnpm:/home/linuxbrew/.linuxbrew/opt/node@22/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/linuxbrew/.linuxbrew/opt/node@22/bin/node packages/server/src/main.ts
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillMode=control-group
+MemoryHigh=4G
+MemoryMax=6G
+OOMPolicy=kill
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

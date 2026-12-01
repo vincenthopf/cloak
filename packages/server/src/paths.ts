@@ -9,3 +9,4 @@ export function expandHome(input: string): string {
 
 export const configDir = path.join(os.homedir(), ".config", "cloak");
 export const defaultArtifactsDir = path.join(os.homedir(), ".local", "share", "cloak", "artifacts");
+export const defaultProfilesDir = path.join(os.homedir(), ".local", "share", "cloak", "profiles");

@@ -1,4 +1,4 @@
-import { errorBody, manifest, recordingList, sessionList, sessionRecord } from "@cloak/server/protocol";
+import { errorBody, manifest, recordingList, sessionList, sessionRecord, type CreateSessionBody } from "@cloak/server/protocol";
 import { z } from "zod";
 
 async function call<T>(method: string, path: string, schema: z.ZodType<T>, body?: unknown): Promise<T> {
@@ -23,7 +23,7 @@ async function call<T>(method: string, path: string, schema: z.ZodType<T>, body?
 export const api = {
   sessions: () => call("GET", "/api/sessions", sessionList).then((value) => value.sessions),
   session: (id: string) => call("GET", `/api/sessions/${id}`, sessionRecord),
-  createSession: () => call("POST", "/api/sessions", sessionRecord, {}),
+  createSession: (options: CreateSessionBody = {}) => call("POST", "/api/sessions", sessionRecord, options),
   stopSession: (id: string) => call("POST", `/api/sessions/${id}/stop`, z.object({ outcome: z.string(), session: sessionRecord })),
   recordings: () => call("GET", "/api/recordings", recordingList).then((value) => value.recordings),
   recording: (id: string) => call("GET", `/api/recordings/${id}`, manifest),

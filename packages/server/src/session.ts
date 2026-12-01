@@ -2,14 +2,15 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import type { BrowserContext, Dialog, Download, Page, Video } from "playwright-core";
+import type { Viewport } from "./config.ts";
 import { ServiceError } from "./errors.ts";
-import type { LiveClientMessage, LogEntry, Manifest, SessionRecord } from "./protocol.ts";
+import type { Profiles } from "./identity.ts";
+import type { EngineKind, HumanMode, IdentityName, LiveClientMessage, LogEntry, Manifest, SessionRecord } from "./protocol.ts";
 import type { Recordings } from "./recordings.ts";
 import { createSandbox, execute, Output, type Sandbox } from "./runner.ts";
 import { snapshotOptionsSchema, Snapshotter } from "./snapshot.ts";
-import type { Viewport } from "./config.ts";
 
-export type SessionLimits = {
+type SessionLimits = {
   runTimeoutMs: number;
   outputBytes: number;
   takeoverWaitMs: number;
@@ -17,15 +18,23 @@ export type SessionLimits = {
   textChars: number;
 };
 
-export type SessionInit = {
+type SessionInit = {
   id: string;
   context: BrowserContext;
+  engine: EngineKind;
+  screencast: "cdp" | "screenshot";
   browserVersion: string;
   viewport: Viewport;
+  identity: IdentityName;
+  profile: string | null;
+  human: HumanMode;
+  paceMs: number;
   record: boolean;
   recordings: Recordings;
+  profiles: Profiles;
   limits: SessionLimits;
   liveUrl: string;
+  canOpenPage: () => boolean;
 };
 
 type RunOutcome = { ok: boolean; output: string; error: string | null; durationMs: number };
@@ -37,11 +46,19 @@ const logLimit = 300;
 export class Session extends EventEmitter<SessionEvents> {
   readonly id: string;
   readonly context: BrowserContext;
+  readonly engine: EngineKind;
+  readonly screencast: "cdp" | "screenshot";
   readonly viewport: Viewport;
+  readonly identity: IdentityName;
+  readonly profile: string | null;
+  readonly human: HumanMode;
+  readonly paceMs: number;
   readonly record: boolean;
   readonly createdAt = new Date();
   state: "running" | "stopped" | "failed" = "running";
   page: Page;
+  private lastActivity = Date.now();
+  private activeRuns = 0;
   private stopping: Promise<void> | undefined;
   private stoppedAt: Date | undefined;
   private failure: string | undefined;
@@ -53,32 +70,43 @@ export class Session extends EventEmitter<SessionEvents> {
   private entries: LogEntry[] = [];
   private urls: string[] = [];
   private videos: Video[] = [];
-  private queue: Promise<unknown> = Promise.resolve();
-  private inputQueue: Promise<unknown> = Promise.resolve();
+  private queue: Promise<void> = Promise.resolve();
+  private inputQueue: Promise<void> = Promise.resolve();
   private readonly sandbox: Sandbox;
   private readonly snapshotter: Snapshotter;
   private readonly manifestBase: Omit<Manifest, "endedAt" | "outcome" | "urls" | "files">;
-
   private readonly recordings: Recordings;
+  private readonly profiles: Profiles;
   private readonly limits: SessionLimits;
   private readonly liveUrl: string;
+  private readonly canOpenPage: () => boolean;
 
   private constructor(init: SessionInit, page: Page) {
     super();
     this.recordings = init.recordings;
+    this.profiles = init.profiles;
     this.limits = init.limits;
     this.liveUrl = init.liveUrl;
+    this.canOpenPage = init.canOpenPage;
     this.id = init.id;
     this.context = init.context;
+    this.engine = init.engine;
+    this.screencast = init.screencast;
     this.viewport = init.viewport;
+    this.identity = init.identity;
+    this.profile = init.profile;
+    this.human = init.human;
+    this.paceMs = init.paceMs;
     this.record = init.record;
     this.page = page;
     this.snapshotter = new Snapshotter({ maxChars: init.limits.snapshotChars, textChars: init.limits.textChars });
     this.manifestBase = {
       version: 1,
       sessionId: init.id,
-      engine: "cloakbrowser",
+      engine: init.engine,
       browserVersion: init.browserVersion,
+      identity: init.identity,
+      profile: init.profile,
       viewport: init.viewport,
       record: init.record,
       startedAt: this.createdAt.toISOString(),
@@ -98,7 +126,15 @@ export class Session extends EventEmitter<SessionEvents> {
     init.context.on("page", (opened) => session.onNewPage(opened));
     fs.mkdirSync(session.downloadsDir, { recursive: true });
     session.writeManifest("recording");
-    session.log("state", `session started at ${init.viewport.width}x${init.viewport.height}${init.record ? ", recording" : ""}`);
+    const tags = [
+      init.identity,
+      `${init.viewport.width}x${init.viewport.height}`,
+      ...(init.profile === null ? [] : [`profile ${init.profile}`]),
+      ...(init.human === "off" ? [] : [`human ${init.human}`]),
+      ...(init.paceMs > 0 ? [`pace ${init.paceMs}ms`] : []),
+      ...(init.record ? ["recording"] : []),
+    ];
+    session.log("state", `session started (${tags.join(", ")})`);
     return session;
   }
 
@@ -110,6 +146,20 @@ export class Session extends EventEmitter<SessionEvents> {
     return [...this.entries];
   }
 
+  get openPages(): number {
+    return this.state === "running" ? this.context.pages().length : 0;
+  }
+
+  isIdle(timeoutMs: number, now = Date.now()): boolean {
+    if (this.state !== "running" || this.stopping !== undefined) return false;
+    if (this.activeRuns > 0 || this.control !== undefined) return false;
+    return now - this.lastActivity >= timeoutMs;
+  }
+
+  notePacing(host: string, delayMs: number): void {
+    this.log("event", `paced navigation to ${host} by ${delayMs} ms`);
+  }
+
   toRecord(): SessionRecord {
     return {
       id: this.id,
@@ -117,10 +167,15 @@ export class Session extends EventEmitter<SessionEvents> {
       createdAt: this.createdAt.toISOString(),
       stoppedAt: this.stoppedAt?.toISOString() ?? null,
       viewport: this.viewport,
+      identity: this.identity,
+      profile: this.profile,
+      human: this.human,
+      paceMs: this.paceMs,
+      engine: this.engine,
       record: this.record,
       url: this.state === "running" ? this.page.url() : (this.urls.at(-1) ?? ""),
       title: this.title,
-      tabs: this.state === "running" ? this.context.pages().length : 0,
+      tabs: this.openPages,
       control: this.control === undefined ? null : { holder: this.control.holder, since: this.control.since.toISOString() },
       liveUrl: this.liveUrl,
       failure: this.failure ?? null,
@@ -128,8 +183,16 @@ export class Session extends EventEmitter<SessionEvents> {
   }
 
   run(code: string, status: (message: string) => void): Promise<RunOutcome> {
+    this.touch();
     const job = this.queue.then(() => this.runNow(code, status));
-    this.queue = job.catch(() => undefined);
+    this.queue = job.then(
+      () => undefined,
+      (error: unknown) => {
+        if (!(error instanceof ServiceError)) {
+          console.error(`session ${this.id} run failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      },
+    );
     return job;
   }
 
@@ -139,6 +202,7 @@ export class Session extends EventEmitter<SessionEvents> {
       throw new ServiceError(409, "control_held", `another viewer has held control since ${this.control.since.toISOString()}`);
     }
     if (this.control !== undefined) return;
+    this.touch();
     this.control = { holder: viewer, since: new Date() };
     this.log("control", "a human took control; agent runs wait for hand-back");
     this.emit("changed");
@@ -146,6 +210,7 @@ export class Session extends EventEmitter<SessionEvents> {
 
   releaseControl(viewer: string): void {
     if (this.control?.holder !== viewer) return;
+    this.touch();
     this.control = undefined;
     this.pending.push("[event] user took over and handed back; take a new snapshot");
     this.log("control", "control handed back to the agent");
@@ -156,8 +221,16 @@ export class Session extends EventEmitter<SessionEvents> {
   input(viewer: string, message: Exclude<LiveClientMessage, { type: "control" }>): Promise<void> {
     this.assertRunning();
     if (this.control?.holder !== viewer) throw new ServiceError(409, "not_in_control", "take over before sending input");
+    this.touch();
     const job = this.inputQueue.then(() => this.dispatchInput(message));
-    this.inputQueue = job.catch(() => undefined);
+    this.inputQueue = job.then(
+      () => undefined,
+      (error: unknown) => {
+        if (this.state === "running") {
+          console.error(`session ${this.id} input failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      },
+    );
     return job;
   }
 
@@ -171,9 +244,20 @@ export class Session extends EventEmitter<SessionEvents> {
     return this.stopping;
   }
 
+  private touch(): void {
+    this.lastActivity = Date.now();
+  }
+
   private async finish(outcome: "stopped" | "failed", reason: string | undefined): Promise<void> {
     if (this.state !== "running") return;
     if (outcome === "stopped") {
+      if (this.profile !== null) {
+        try {
+          await this.profiles.save(this.profile, this.context);
+        } catch (error) {
+          console.error(`session ${this.id} profile save failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       if (this.record) await this.context.tracing.stop({ path: path.join(this.recordings.dir(this.id), "trace.zip") });
       await this.context.close();
     }
@@ -214,23 +298,30 @@ export class Session extends EventEmitter<SessionEvents> {
 
   private async runNow(code: string, status: (message: string) => void): Promise<RunOutcome> {
     this.assertRunning();
-    if (this.control !== undefined) {
-      status(`waiting: a human has held control in the web UI since ${this.control.since.toISOString()}`);
-      await this.waitForHandback();
-      this.assertRunning();
+    this.activeRuns += 1;
+    try {
+      if (this.control !== undefined) {
+        status(`waiting: a human has held control in the web UI since ${this.control.since.toISOString()}`);
+        await this.waitForHandback();
+        this.assertRunning();
+      }
+      this.touch();
+      const started = Date.now();
+      const output = new Output(this.limits.outputBytes);
+      for (const line of this.late.splice(0)) output.line(`[late output] ${line}`);
+      for (const line of this.pending.splice(0)) output.line(line);
+      this.log("run", "run started");
+      const result = await execute(this.sandbox, code, output, this.limits.runTimeoutMs);
+      this.adoptSandboxPage();
+      for (const line of this.pending.splice(0)) output.line(line);
+      const durationMs = Date.now() - started;
+      this.log("run", `run ${result.ok ? "finished" : "failed"} in ${(durationMs / 1000).toFixed(1)} s${result.error === null ? "" : `: ${result.error.split("\n")[0] ?? ""}`}`);
+      this.refreshTitle(this.page);
+      this.touch();
+      return { ok: result.ok, output: output.text(), error: result.error, durationMs };
+    } finally {
+      this.activeRuns -= 1;
     }
-    const started = Date.now();
-    const output = new Output(this.limits.outputBytes);
-    for (const line of this.late.splice(0)) output.line(`[late output] ${line}`);
-    for (const line of this.pending.splice(0)) output.line(line);
-    this.log("run", "run started");
-    const result = await execute(this.sandbox, code, output, this.limits.runTimeoutMs);
-    this.adoptSandboxPage();
-    for (const line of this.pending.splice(0)) output.line(line);
-    const durationMs = Date.now() - started;
-    this.log("run", `run ${result.ok ? "finished" : "failed"} in ${(durationMs / 1000).toFixed(1)} s${result.error === null ? "" : `: ${result.error.split("\n")[0] ?? ""}`}`);
-    this.refreshTitle(this.page);
-    return { ok: result.ok, output: output.text(), error: result.error, durationMs };
   }
 
   private waitForHandback(): Promise<void> {
@@ -299,24 +390,41 @@ export class Session extends EventEmitter<SessionEvents> {
         this.title = title;
         this.emit("changed");
       },
-      () => undefined,
+      (error: unknown) => {
+        if (!page.isClosed()) console.error(`title read ${this.id}: ${error instanceof Error ? error.message : String(error)}`);
+      },
     );
   }
 
   private onNewPage(page: Page): void {
+    if (!this.canOpenPage()) {
+      const blockedUrl = page.url();
+      void page.close().then(
+        () => this.event(`new tab closed: host page cap reached (${blockedUrl})`),
+        (error: unknown) => console.error(`close capped page ${this.id}: ${error instanceof Error ? error.message : String(error)}`),
+      );
+      return;
+    }
     this.watchPage(page);
     const index = this.tabIndex(page);
-    page
-      .waitForLoadState("domcontentloaded", { timeout: 5000 })
-      .catch(() => undefined)
-      .then(async () => {
+    const announce = async () => {
+      try {
+        await page.waitForLoadState("domcontentloaded", { timeout: 5000 });
+      } catch (error) {
         if (page.isClosed()) return;
-        const opener = await page.opener();
-        const title = await page.title().catch(() => "");
-        const kind = opener === null ? "tab opened" : "popup opened";
-        this.event(`${kind}: tabs[${index}] "${title}" (${page.url()}). Switch with page = tabs[${index}]`);
-        this.emit("changed");
+        this.log("event", `tab load wait ended: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (page.isClosed()) return;
+      const opener = await page.opener();
+      const title = await page.title().catch((error: unknown) => {
+        console.error(`new page title ${this.id}: ${error instanceof Error ? error.message : String(error)}`);
+        return "";
       });
+      const kind = opener === null ? "tab opened" : "popup opened";
+      this.event(`${kind}: tabs[${index}] "${title}" (${page.url()}). Switch with page = tabs[${index}]`);
+      this.emit("changed");
+    };
+    void announce();
   }
 
   private watchPage(page: Page): void {
@@ -386,27 +494,40 @@ export class Session extends EventEmitter<SessionEvents> {
   private async dispatchInput(message: Exclude<LiveClientMessage, { type: "control" }>): Promise<void> {
     const size = this.page.viewportSize() ?? this.viewport;
     const { mouse, keyboard } = this.page;
-    if (message.type === "mouse") {
-      const x = message.x * size.width;
-      const y = message.y * size.height;
-      const button = message.button === undefined ? {} : { button: message.button };
-      if (message.kind === "move") await mouse.move(x, y);
-      else if (message.kind === "down") {
-        await mouse.move(x, y);
-        await mouse.down(button);
-      } else await mouse.up(button);
-      return;
+    switch (message.type) {
+      case "mouse": {
+        const x = message.x * size.width;
+        const y = message.y * size.height;
+        const button = message.button === undefined ? {} : { button: message.button };
+        if (message.kind === "move") await mouse.move(x, y);
+        else if (message.kind === "down") {
+          await mouse.move(x, y);
+          await mouse.down(button);
+        } else await mouse.up(button);
+        return;
+      }
+      case "wheel": {
+        await mouse.move(message.x * size.width, message.y * size.height);
+        await mouse.wheel(message.deltaX, message.deltaY);
+        return;
+      }
+      case "text": {
+        await keyboard.insertText(message.text);
+        return;
+      }
+      case "key": {
+        if ([...message.key].length === 1) {
+          if (message.kind === "down") await keyboard.type(message.key);
+          return;
+        }
+        if (message.kind === "down") await keyboard.down(message.key);
+        else await keyboard.up(message.key);
+        return;
+      }
+      default: {
+        const unreachable: never = message;
+        throw new Error(`unexpected input message: ${String(unreachable)}`);
+      }
     }
-    if (message.type === "wheel") {
-      await mouse.move(message.x * size.width, message.y * size.height);
-      await mouse.wheel(message.deltaX, message.deltaY);
-      return;
-    }
-    if ([...message.key].length === 1) {
-      if (message.kind === "down") await keyboard.type(message.key);
-      return;
-    }
-    if (message.kind === "down") await keyboard.down(message.key);
-    else await keyboard.up(message.key);
   }
 }

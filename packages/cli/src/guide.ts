@@ -1,14 +1,22 @@
 export const guide = `cloak guide
 
 cloak drives isolated browser sessions on a cloakd host. Each session is a
-CloakBrowser (Chromium) context with its own cookies, storage and viewport
-(1440x900 unless set). Sessions record video and a Playwright trace by default.
+CloakBrowser (stealth Chromium) context with its own cookies, storage, device
+identity and viewport (macos-chrome 1440x900 Australia/Sydney unless set).
+Sessions record video and a Playwright trace by default.
 
 Workflow
   cloak sessions create                    prints the new session id
+  cloak sessions create --identity iphone-safari --profile shop
   cloak run --session ID 'CODE'            JavaScript against page, output on stdout
   cloak open ID                            live-view URL for a human
-  cloak sessions stop ID                   ends the session and saves the recording
+  cloak sessions stop ID                   ends the session and saves recording + profile
+
+Device identities & stealth
+  --identity macos-chrome | iphone-safari | linux-desktop
+  --profile NAME                           persists cookies and localStorage across runs
+  --human off | default | careful          optional human-like pointer and typing cadence
+  --pace-ms MS                             optional per-domain navigation delay with jitter
 
 Code
   run takes JavaScript with top-level await. No import or require.

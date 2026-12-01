@@ -1,9 +1,11 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { BrowserHost } from "./browser-host.ts";
-import { publicUrl, type Config, type Viewport } from "./config.ts";
+import { publicUrl, type Config } from "./config.ts";
 import { ServiceError } from "./errors.ts";
+import { applyIdentityScript, contextOptionsForIdentity, Profiles, resolveIdentity } from "./identity.ts";
 import { availableMemoryMb } from "./memory.ts";
+import { applyHumanBehavior, DomainPacer } from "./pacer.ts";
 import type { CreateSessionBody } from "./protocol.ts";
 import type { Recordings } from "./recordings.ts";
 import { Session } from "./session.ts";
@@ -11,17 +13,27 @@ import { Session } from "./session.ts";
 export class Sessions {
   private readonly sessions = new Map<string, Session>();
   private readonly browser: BrowserHost;
-  private admission: Promise<unknown> = Promise.resolve();
+  private readonly profiles: Profiles;
+  private admission: Promise<void> = Promise.resolve();
   private reserved = 0;
-
+  private reaperTimer: NodeJS.Timeout | undefined;
   private readonly config: Config;
   private readonly recordings: Recordings;
 
   constructor(config: Config, recordings: Recordings) {
     this.config = config;
     this.recordings = recordings;
+    this.profiles = new Profiles(config.profilesDir);
     this.browser = new BrowserHost(
-      { binaryPath: config.browser.binaryPath, headless: config.browser.headless, recycleAfter: config.browser.recycleAfterSessions },
+      {
+        kind: config.browser.engine,
+        binaryPath: config.browser.binaryPath,
+        headless: config.browser.headless,
+        timezone: config.sessions.defaultTimezone,
+        locale: config.sessions.defaultLocale,
+        tag: config.browser.processTag,
+        recycleAfter: config.browser.recycleAfterSessions,
+      },
       (reason) => {
         for (const session of this.running()) void session.fail(reason);
       },
@@ -32,8 +44,28 @@ export class Sessions {
     return this.browser.status;
   }
 
+  listProfiles(): string[] {
+    return this.profiles.list();
+  }
+
+  startReaper(): number {
+    const reaped = this.browser.reapOrphans();
+    const idleMs = this.config.sessions.idleTimeoutSeconds * 1000;
+    if (idleMs > 0 && this.reaperTimer === undefined) {
+      this.reaperTimer = setInterval(() => {
+        void this.reapIdle(idleMs);
+      }, Math.min(60_000, Math.max(5_000, Math.floor(idleMs / 4))));
+      this.reaperTimer.unref();
+    }
+    return reaped;
+  }
+
   running(): Session[] {
     return [...this.sessions.values()].filter((session) => session.state === "running");
+  }
+
+  openPages(): number {
+    return this.running().reduce((total, session) => total + session.openPages, 0);
   }
 
   list(): Session[] {
@@ -52,7 +84,14 @@ export class Sessions {
 
   create(body: CreateSessionBody, status: (message: string) => void): Promise<Session> {
     const job = this.admission.then(() => this.admitAndOpen(body, status));
-    this.admission = job.catch(() => undefined);
+    this.admission = job.then(
+      () => undefined,
+      (error: unknown) => {
+        if (!(error instanceof ServiceError)) {
+          console.error(`session create failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      },
+    );
     return job;
   }
 
@@ -82,13 +121,31 @@ export class Sessions {
   }
 
   async shutdown(): Promise<void> {
+    if (this.reaperTimer !== undefined) {
+      clearInterval(this.reaperTimer);
+      this.reaperTimer = undefined;
+    }
     for (const session of this.running()) await session.stop();
     await this.browser.close();
+    this.browser.reapOrphans();
+  }
+
+  private async reapIdle(idleMs: number): Promise<void> {
+    const now = Date.now();
+    for (const session of this.running()) {
+      if (!session.isIdle(idleMs, now)) continue;
+      console.error(`reaping idle session ${session.id}`);
+      await this.stop(session.id).catch((error: unknown) => {
+        console.error(`idle reap failed for ${session.id}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
   }
 
   private blocker(): string | undefined {
     const running = this.running().length + this.reserved;
     if (running >= this.config.sessions.max) return `${running} of ${this.config.sessions.max} sessions are running (sessions.max)`;
+    const pages = this.openPages() + this.reserved;
+    if (pages >= this.config.sessions.maxPages) return `${pages} of ${this.config.sessions.maxPages} pages are open (sessions.maxPages)`;
     const available = availableMemoryMb();
     const floor = this.config.sessions.minAvailableMemoryMb;
     if (available < floor) return `available memory is ${available} MB, below the ${floor} MB floor (sessions.minAvailableMemoryMb)`;
@@ -96,6 +153,12 @@ export class Sessions {
   }
 
   private async admitAndOpen(body: CreateSessionBody, status: (message: string) => void): Promise<Session> {
+    if (body.profile !== undefined) {
+      const holder = this.running().find((session) => session.profile === body.profile);
+      if (holder !== undefined) {
+        throw new ServiceError(409, "profile_in_use", `profile ${body.profile} is already open in session ${holder.id}`);
+      }
+    }
     const waitMs = this.config.sessions.admissionWaitSeconds * 1000;
     const deadline = Date.now() + waitMs;
     let reason = this.blocker();
@@ -117,24 +180,43 @@ export class Sessions {
 
   private async open(body: CreateSessionBody): Promise<Session> {
     const id = `s_${crypto.randomBytes(5).toString("hex")}`;
-    const viewport: Viewport = body.viewport ?? this.config.sessions.defaultViewport;
+    const identityName = body.identity ?? this.config.sessions.defaultIdentity;
+    const identity = resolveIdentity(identityName, {
+      ...(body.viewport === undefined ? {} : { viewport: body.viewport }),
+      locale: body.locale ?? this.config.sessions.defaultLocale,
+      timezoneId: body.timezone ?? this.config.sessions.defaultTimezone,
+    });
     const record = body.record ?? true;
-    const browser = await this.browser.acquire();
+    const profile = body.profile ?? null;
+    const human = body.human ?? this.config.sessions.defaultHuman;
+    const paceMs = body.paceMs ?? this.config.sessions.defaultPaceMs;
+    const engine = await this.browser.acquire();
     try {
       const dir = this.recordings.dir(id);
-      const context = await browser.newContext({
-        viewport,
+      const storageState = profile === null ? undefined : this.profiles.existingFile(profile);
+      const context = await engine.browser.newContext({
+        ...contextOptionsForIdentity(identity, engine.supportsMobile),
         acceptDownloads: true,
+        ...(storageState === undefined ? {} : { storageState }),
         ...(record ? { recordVideo: { dir: path.join(dir, "videos") } } : {}),
       });
+      await applyIdentityScript(context, identity);
+      applyHumanBehavior(context, human, engine.kind);
       if (record) await context.tracing.start({ screenshots: true, snapshots: true, title: id });
       const session = await Session.open({
         id,
         context,
-        browserVersion: browser.version(),
-        viewport,
+        engine: engine.kind,
+        screencast: engine.screencast,
+        browserVersion: engine.browser.version(),
+        viewport: identity.viewport,
+        identity: identity.name,
+        profile,
+        human,
+        paceMs,
         record,
         recordings: this.recordings,
+        profiles: this.profiles,
         limits: {
           runTimeoutMs: this.config.run.timeoutSeconds * 1000,
           outputBytes: this.config.run.outputBytes,
@@ -143,7 +225,12 @@ export class Sessions {
           textChars: this.config.snapshot.textChars,
         },
         liveUrl: `${publicUrl(this.config)}/#/sessions/${id}`,
+        canOpenPage: () => this.openPages() <= this.config.sessions.maxPages,
       });
+      if (paceMs > 0) {
+        const pacer = new DomainPacer(paceMs);
+        await pacer.attach(context, (host, delayMs) => session.notePacing(host, delayMs));
+      }
       this.sessions.set(id, session);
       return session;
     } catch (error) {

@@ -10,6 +10,10 @@ function digest(value: string): Buffer {
   return crypto.createHash("sha256").update(value).digest();
 }
 
+function secureFlag(request: IncomingMessage): string {
+  return request.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
+}
+
 export class Auth {
   private readonly tokens: TokenEntry[];
   private readonly cookies = new Map<string, string>();
@@ -49,16 +53,16 @@ export class Auth {
     return matched;
   }
 
-  createCookie(clientName: string): string {
+  createCookie(clientName: string, request: IncomingMessage): string {
     const id = crypto.randomBytes(32).toString("base64url");
     this.cookies.set(id, clientName);
-    return `${cookieName}=${id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000`;
+    return `${cookieName}=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${secureFlag(request)}`;
   }
 
   clearCookie(request: IncomingMessage): string {
     const id = readCookie(request);
     if (id !== undefined) this.cookies.delete(id);
-    return `${cookieName}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+    return `${cookieName}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secureFlag(request)}`;
   }
 
   identify(request: IncomingMessage): string | undefined {

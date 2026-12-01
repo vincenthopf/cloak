@@ -1,9 +1,17 @@
-import type { LogEntry, Manifest, SessionRecord } from "@cloak/server/protocol";
+import type { CreateSessionBody, LogEntry, Manifest, SessionRecord } from "@cloak/server/protocol";
 import { api, fileUrl } from "./api.ts";
 import { clock, dateTime, h, length, relative, size } from "./dom.ts";
-import { attachInput, LiveConnection } from "./live.ts";
+import { attachInput, attachMobileKeyboard, LiveConnection } from "./live.ts";
 
 export type View = { element: HTMLElement; dispose: () => void };
+
+type IdentityOption = NonNullable<CreateSessionBody["identity"]>;
+
+const identityOptions: Array<{ value: IdentityOption; label: string }> = [
+  { value: "macos-chrome", label: "macOS Chrome" },
+  { value: "iphone-safari", label: "iPhone Safari" },
+  { value: "linux-desktop", label: "Linux Desktop" },
+];
 
 function stateLabel(session: SessionRecord): HTMLElement {
   const human = session.control !== null;
@@ -26,12 +34,17 @@ export function sessionsView(): View {
   const status = h("p", { class: "muted count" });
   const notice = h("div");
   const cards = new Map<string, { element: HTMLElement; key: string; live: LiveConnection | undefined }>();
+  const identitySelect = h(
+    "select",
+    { class: "select", "aria-label": "Device identity" },
+    ...identityOptions.map((item) => h("option", { value: item.value }, item.label)),
+  );
   const create = h("button", { class: "button primary", type: "button" }, "New session");
   create.addEventListener("click", () => {
     create.setAttribute("disabled", "");
     notice.replaceChildren();
     api
-      .createSession()
+      .createSession({ identity: identitySelect.value as IdentityOption })
       .then((session) => location.assign(`#/sessions/${session.id}`))
       .catch((error: unknown) => notice.replaceChildren(errorLine(error)))
       .finally(() => create.removeAttribute("disabled"));
@@ -45,6 +58,7 @@ export function sessionsView(): View {
       canvas,
       session.state === "running" ? null : h("span", { class: "thumb-note" }, session.record ? "recording saved" : "not recorded"),
     );
+    const meta = [session.identity, shortUrl(session.url), relative(session.createdAt)].join(" · ");
     const element = h(
       "a",
       { class: "card", href: session.state === "running" || !session.record ? `#/sessions/${session.id}` : `#/recordings/${session.id}` },
@@ -54,7 +68,7 @@ export function sessionsView(): View {
         { class: "card-body" },
         h("div", { class: "card-row" }, h("span", { class: "mono" }, session.id), stateLabel(session)),
         h("p", { class: "card-title" }, session.title === "" ? shortUrl(session.url) : session.title),
-        h("p", { class: "card-meta mono" }, `${shortUrl(session.url)} · ${relative(session.createdAt)}`),
+        h("p", { class: "card-meta mono" }, meta),
       ),
     );
     const live = session.state === "running" ? new LiveConnection(session.id, "thumb", canvas) : undefined;
@@ -69,7 +83,7 @@ export function sessionsView(): View {
     const ordered: HTMLElement[] = [];
     for (const session of sessions) {
       seen.add(session.id);
-      const key = `${session.state}|${session.title}|${session.url}|${session.control === null}`;
+      const key = `${session.state}|${session.title}|${session.url}|${session.identity}|${session.control === null}`;
       const existing = cards.get(session.id);
       if (existing !== undefined && existing.key === key) {
         ordered.push(existing.element);
@@ -92,7 +106,8 @@ export function sessionsView(): View {
     grid.replaceChildren(...ordered);
   };
 
-  const element = h("section", { class: "page" }, h("header", { class: "page-head" }, h("div", {}, h("h1", {}, "Sessions"), status), create), notice, grid);
+  const controls = h("div", { class: "actions" }, identitySelect, create);
+  const element = h("section", { class: "page" }, h("header", { class: "page-head" }, h("div", {}, h("h1", {}, "Sessions"), status), controls), notice, grid);
   const tick = () => refresh().catch((error: unknown) => notice.replaceChildren(errorLine(error)));
   void tick();
   const timer = window.setInterval(tick, 3000);
@@ -111,9 +126,45 @@ export function sessionView(id: string): View {
   const title = h("h1", { class: "mono" }, id);
   const badge = h("span");
   const url = h("p", { class: "url mono" });
+  const details = h("p", { class: "muted session-meta mono" });
   const hint = h("p", { class: "muted control-hint" });
+  const keyboardButton = h("button", { class: "button", type: "button", hidden: true }, "Keyboard");
   const takeButton = h("button", { class: "button primary", type: "button" }, "Take over");
   const stopButton = h("button", { class: "button", type: "button" }, "Stop session");
+  const relayLabel = h("label", { class: "sr-only", for: "live-keyboard-relay" }, "Type into remote page");
+  const relayInput = h("input", {
+    id: "live-keyboard-relay",
+    class: "relay-input",
+    type: "text",
+    placeholder: "Tap here to type or paste into the page…",
+    autocomplete: "off",
+    autocorrect: "off",
+    autocapitalize: "off",
+    spellcheck: "false",
+    enterkeyhint: "send",
+  });
+  const quickKeys: Array<{ label: string; key: string }> = [
+    { label: "Enter", key: "Enter" },
+    { label: "Backspace", key: "Backspace" },
+    { label: "Tab", key: "Tab" },
+    { label: "Esc", key: "Escape" },
+  ];
+  const keyButtons = quickKeys.map((item) => {
+    const button = h("button", { class: "button key-btn", type: "button" }, item.label);
+    button.addEventListener("click", () => {
+      if (!holding()) return;
+      connection.send({ type: "key", kind: "down", key: item.key });
+      connection.send({ type: "key", kind: "up", key: item.key });
+    });
+    return button;
+  });
+  const takeoverBar = h(
+    "div",
+    { class: "takeover-bar", hidden: true },
+    relayLabel,
+    relayInput,
+    h("div", { class: "key-row" }, ...keyButtons),
+  );
   const log = h("ol", { class: "log" });
   const notice = h("div");
   let viewer = "";
@@ -130,9 +181,19 @@ export function sessionView(id: string): View {
     current = session;
     badge.replaceChildren(stateLabel(session));
     url.textContent = session.url === "" ? "about:blank" : session.url;
+    const meta = [
+      session.identity,
+      `${session.viewport.width}×${session.viewport.height}`,
+      ...(session.profile === null ? [] : [`profile:${session.profile}`]),
+      ...(session.human === "off" ? [] : [`human:${session.human}`]),
+      ...(session.paceMs === 0 ? [] : [`pace:${session.paceMs}ms`]),
+    ];
+    details.textContent = meta.join(" · ");
     if (session.state !== "running") {
       takeButton.hidden = true;
       stopButton.hidden = true;
+      keyboardButton.hidden = true;
+      takeoverBar.hidden = true;
       hint.replaceChildren(
         `This session is ${session.state}. `,
         session.record ? h("a", { href: `#/recordings/${session.id}` }, "Open the recording") : "It was not recorded.",
@@ -149,9 +210,11 @@ export function sessionView(id: string): View {
     takeButton.hidden = false;
     takeButton.textContent = mine ? "Hand back" : "Take over";
     takeButton.toggleAttribute("disabled", other);
+    keyboardButton.hidden = !mine;
+    takeoverBar.hidden = !mine;
     stage.classList.toggle("in-control", mine);
     hint.textContent = mine
-      ? "You have control. Clicks and keys go to the page; agent runs wait until you hand back."
+      ? "You have control. Tap the page to focus a field, then type directly or use the keyboard bar below."
       : other
         ? "Another viewer has control."
         : "The agent has control. Take over to use the page yourself.";
@@ -173,7 +236,12 @@ export function sessionView(id: string): View {
     },
   });
   const detachInput = attachInput(canvas, connection, holding);
+  const detachMobile = attachMobileKeyboard(relayInput, connection, holding);
 
+  keyboardButton.addEventListener("click", () => {
+    if (!holding()) return;
+    relayInput.focus();
+  });
   takeButton.addEventListener("click", () => {
     notice.replaceChildren();
     connection.send({ type: "control", action: holding() ? "release" : "take" });
@@ -194,13 +262,19 @@ export function sessionView(id: string): View {
     "section",
     { class: "page" },
     h("a", { class: "back", href: "#/sessions" }, "Sessions"),
-    h("header", { class: "page-head" }, h("div", { class: "head-text" }, h("div", { class: "title-row" }, title, badge), url), h("div", { class: "actions" }, takeButton, stopButton)),
+    h(
+      "header",
+      { class: "page-head" },
+      h("div", { class: "head-text" }, h("div", { class: "title-row" }, title, badge), url, details),
+      h("div", { class: "actions" }, keyboardButton, takeButton, stopButton),
+    ),
     notice,
-    h("div", { class: "session-layout" }, h("div", {}, stage, hint), h("aside", { class: "panel" }, h("h2", {}, "Events"), log)),
+    h("div", { class: "session-layout" }, h("div", {}, stage, takeoverBar, hint), h("aside", { class: "panel" }, h("h2", {}, "Events"), log)),
   );
   return {
     element,
     dispose: () => {
+      detachMobile();
       detachInput();
       connection.close();
     },
@@ -291,10 +365,13 @@ function recordingDetail(recording: Manifest): HTMLElement {
         h("dd", {}, dateTime(recording.startedAt)),
         h("dt", {}, "Length"),
         h("dd", {}, length(recording.startedAt, recording.endedAt)),
+        h("dt", {}, "Identity"),
+        h("dd", { class: "mono" }, recording.identity),
+        ...(recording.profile === null ? [] : [h("dt", {}, "Profile"), h("dd", { class: "mono" }, recording.profile)]),
         h("dt", {}, "Viewport"),
         h("dd", { class: "mono" }, `${recording.viewport.width}×${recording.viewport.height}`),
         h("dt", {}, "Browser"),
-        h("dd", { class: "mono" }, recording.browserVersion),
+        h("dd", { class: "mono" }, `${recording.engine} ${recording.browserVersion}`),
       ),
       trace === undefined
         ? null

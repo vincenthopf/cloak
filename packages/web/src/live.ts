@@ -1,7 +1,7 @@
 import { liveServerMessage, type LiveClientMessage, type LiveServerMessage } from "@cloak/server/protocol";
 import { liveSocketUrl } from "./api.ts";
 
-export type LiveHandlers = {
+type LiveHandlers = {
   onMessage?: (message: LiveServerMessage) => void;
   onClose?: (reason: string) => void;
 };
@@ -64,6 +64,22 @@ export class LiveConnection {
 }
 
 const buttons = ["left", "middle", "right"] as const;
+const relaySentinel = "\u200B";
+const relaySpecialKeys = new Set([
+  "Enter",
+  "Backspace",
+  "Tab",
+  "Escape",
+  "ArrowUp",
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+]);
+
+function sendKeyTap(connection: LiveConnection, key: string): void {
+  connection.send({ type: "key", kind: "down", key });
+  connection.send({ type: "key", kind: "up", key });
+}
 
 export function attachInput(canvas: HTMLCanvasElement, connection: LiveConnection, enabled: () => boolean): () => void {
   const point = (event: MouseEvent) => {
@@ -88,7 +104,7 @@ export function attachInput(canvas: HTMLCanvasElement, connection: LiveConnectio
     if (!enabled()) return;
     event.preventDefault();
     if (kind === "down") {
-      canvas.focus();
+      if (event.pointerType !== "touch") canvas.focus();
       canvas.setPointerCapture(event.pointerId);
     }
     const button = buttons[event.button] ?? "left";
@@ -126,5 +142,102 @@ export function attachInput(canvas: HTMLCanvasElement, connection: LiveConnectio
     canvas.removeEventListener("keydown", keyDown);
     canvas.removeEventListener("keyup", keyUp);
     canvas.removeEventListener("contextmenu", onContext);
+  };
+}
+
+export function attachMobileKeyboard(
+  input: HTMLInputElement,
+  connection: LiveConnection,
+  enabled: () => boolean,
+): () => void {
+  let composing = false;
+
+  const resetSentinel = () => {
+    input.value = relaySentinel;
+    input.setSelectionRange(1, 1);
+  };
+
+  const flushText = () => {
+    const raw = input.value;
+    if (raw === "") {
+      sendKeyTap(connection, "Backspace");
+      resetSentinel();
+      return;
+    }
+    const cleaned = raw.replaceAll(relaySentinel, "");
+    if (cleaned.length > 0) connection.send({ type: "text", text: cleaned });
+    resetSentinel();
+  };
+
+  const onFocus = () => {
+    if (!enabled()) return;
+    resetSentinel();
+  };
+
+  const onBlur = () => {
+    composing = false;
+    input.value = "";
+  };
+
+  const onCompositionStart = () => {
+    composing = true;
+  };
+
+  const onCompositionEnd = () => {
+    composing = false;
+    if (!enabled()) return;
+    flushText();
+  };
+
+  const onInput = (event: Event) => {
+    if (!enabled() || composing) return;
+    const inputEvent = event as InputEvent;
+    if (inputEvent.inputType === "deleteContentBackward" && input.value === "") {
+      sendKeyTap(connection, "Backspace");
+      resetSentinel();
+      return;
+    }
+    if (inputEvent.inputType === "insertLineBreak") {
+      sendKeyTap(connection, "Enter");
+      resetSentinel();
+      return;
+    }
+    flushText();
+  };
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (!enabled() || composing || event.isComposing) return;
+    if (relaySpecialKeys.has(event.key)) {
+      event.preventDefault();
+      sendKeyTap(connection, event.key);
+      resetSentinel();
+    }
+  };
+
+  const onPaste = (event: ClipboardEvent) => {
+    if (!enabled()) return;
+    const text = event.clipboardData?.getData("text") ?? "";
+    if (text === "") return;
+    event.preventDefault();
+    connection.send({ type: "text", text });
+    resetSentinel();
+  };
+
+  input.addEventListener("focus", onFocus);
+  input.addEventListener("blur", onBlur);
+  input.addEventListener("compositionstart", onCompositionStart);
+  input.addEventListener("compositionend", onCompositionEnd);
+  input.addEventListener("input", onInput);
+  input.addEventListener("keydown", onKeyDown);
+  input.addEventListener("paste", onPaste);
+
+  return () => {
+    input.removeEventListener("focus", onFocus);
+    input.removeEventListener("blur", onBlur);
+    input.removeEventListener("compositionstart", onCompositionStart);
+    input.removeEventListener("compositionend", onCompositionEnd);
+    input.removeEventListener("input", onInput);
+    input.removeEventListener("keydown", onKeyDown);
+    input.removeEventListener("paste", onPaste);
   };
 }

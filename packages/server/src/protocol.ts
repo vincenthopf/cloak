@@ -1,8 +1,21 @@
 import { z } from "zod";
 
-export const viewportRecord = z.object({ width: z.number().int(), height: z.number().int() });
+export const engineKindSchema = z.enum(["cloakbrowser", "camoufox"]);
+export type EngineKind = z.infer<typeof engineKindSchema>;
 
-export const sessionState = z.enum(["running", "stopped", "failed"]);
+export const identityNameSchema = z.enum(["macos-chrome", "iphone-safari", "linux-desktop"]);
+export type IdentityName = z.infer<typeof identityNameSchema>;
+
+const profileNameSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9_-]{0,47}$/, "profile name must be 1-48 lowercase letters, digits, - or _");
+
+export const humanModeSchema = z.enum(["off", "default", "careful"]);
+export type HumanMode = z.infer<typeof humanModeSchema>;
+
+const viewportRecord = z.object({ width: z.number().int(), height: z.number().int() });
+
+const sessionState = z.enum(["running", "stopped", "failed"]);
 
 export const sessionRecord = z.object({
   id: z.string(),
@@ -10,6 +23,11 @@ export const sessionRecord = z.object({
   createdAt: z.string(),
   stoppedAt: z.string().nullable(),
   viewport: viewportRecord,
+  identity: identityNameSchema,
+  profile: z.string().nullable(),
+  human: humanModeSchema,
+  paceMs: z.number().int(),
+  engine: engineKindSchema,
   record: z.boolean(),
   url: z.string(),
   title: z.string(),
@@ -25,6 +43,12 @@ export const sessionList = z.object({ sessions: z.array(sessionRecord) });
 export const createSessionBody = z
   .object({
     viewport: z.object({ width: z.number().int().min(200).max(7680), height: z.number().int().min(200).max(4320) }).optional(),
+    identity: identityNameSchema.optional(),
+    profile: profileNameSchema.optional(),
+    timezone: z.string().min(1).max(64).optional(),
+    locale: z.string().min(2).max(32).optional(),
+    human: humanModeSchema.optional(),
+    paceMs: z.number().int().min(0).max(60000).optional(),
     record: z.boolean().optional(),
   })
   .strict();
@@ -44,7 +68,7 @@ export const runLine = z.discriminatedUnion("type", [
 ]);
 export type RunLine = z.infer<typeof runLine>;
 
-export const artifactFile = z.object({
+const artifactFile = z.object({
   name: z.string(),
   kind: z.enum(["video", "trace", "download"]),
   bytes: z.number().int(),
@@ -53,8 +77,10 @@ export const artifactFile = z.object({
 export const manifest = z.object({
   version: z.literal(1),
   sessionId: z.string(),
-  engine: z.literal("cloakbrowser"),
+  engine: engineKindSchema,
   browserVersion: z.string(),
+  identity: identityNameSchema.default("macos-chrome"),
+  profile: z.string().nullable().default(null),
   viewport: viewportRecord,
   record: z.boolean(),
   startedAt: z.string(),
@@ -67,12 +93,26 @@ export type Manifest = z.infer<typeof manifest>;
 
 export const recordingList = z.object({ recordings: z.array(manifest) });
 
+export const profileList = z.object({ profiles: z.array(z.string()) });
+
 export const healthRecord = z.object({
   version: z.string(),
   client: z.string(),
-  browser: z.object({ running: z.boolean(), version: z.string().nullable(), sessionsServed: z.number().int(), recycleAfter: z.number().int() }),
+  browser: z.object({
+    engine: engineKindSchema,
+    running: z.boolean(),
+    version: z.string().nullable(),
+    pid: z.number().int().nullable(),
+    sessionsServed: z.number().int(),
+    recycleAfter: z.number().int(),
+  }),
   memory: z.object({ availableMb: z.number().int(), floorMb: z.number().int() }),
-  sessions: z.object({ running: z.number().int(), max: z.number().int() }),
+  sessions: z.object({
+    running: z.number().int(),
+    max: z.number().int(),
+    pages: z.number().int(),
+    maxPages: z.number().int(),
+  }),
 });
 export type HealthRecord = z.infer<typeof healthRecord>;
 
@@ -102,5 +142,6 @@ export const liveClientMessage = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("wheel"), x: z.number().min(0).max(1), y: z.number().min(0).max(1), deltaX: z.number(), deltaY: z.number() }),
   z.object({ type: z.literal("key"), kind: z.enum(["down", "up"]), key: z.string().min(1).max(32) }),
+  z.object({ type: z.literal("text"), text: z.string().min(1).max(1024) }),
 ]);
 export type LiveClientMessage = z.infer<typeof liveClientMessage>;

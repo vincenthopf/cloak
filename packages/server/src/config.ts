@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { configDir, defaultArtifactsDir, expandHome } from "./paths.ts";
+import { configDir, defaultArtifactsDir, defaultProfilesDir, expandHome } from "./paths.ts";
+import { engineKindSchema, humanModeSchema, identityNameSchema } from "./protocol.ts";
 
 const viewportSchema = z.object({
   width: z.number().int().min(200).max(7680),
@@ -19,19 +20,29 @@ const configSchema = z
     publicUrl: z.url().optional(),
     tokensFile: z.string().default(path.join(configDir, "tokens")),
     artifactsDir: z.string().default(defaultArtifactsDir),
+    profilesDir: z.string().default(defaultProfilesDir),
     browser: z
       .object({
+        engine: engineKindSchema.default("cloakbrowser"),
         binaryPath: z.string().optional(),
         headless: z.boolean().default(true),
         recycleAfterSessions: z.number().int().min(1).default(20),
+        processTag: z.string().min(1).default("cloakd"),
       })
       .prefault({}),
     sessions: z
       .object({
-        max: z.number().int().min(1).default(6),
+        max: z.number().int().min(1).default(3),
+        maxPages: z.number().int().min(1).default(3),
         minAvailableMemoryMb: z.number().int().min(0).default(6144),
         admissionWaitSeconds: z.number().min(0).default(30),
+        idleTimeoutSeconds: z.number().int().min(0).default(1800),
         defaultViewport: viewportSchema.default({ width: 1440, height: 900 }),
+        defaultIdentity: identityNameSchema.default("macos-chrome"),
+        defaultTimezone: z.string().min(1).default("Australia/Sydney"),
+        defaultLocale: z.string().min(2).default("en-AU"),
+        defaultHuman: humanModeSchema.default("off"),
+        defaultPaceMs: z.number().int().min(0).max(60000).default(0),
       })
       .prefault({}),
     run: z
@@ -71,6 +82,7 @@ export function loadConfig(): { config: Config; source: string } {
   const config = parsed.data;
   config.tokensFile = expandHome(config.tokensFile);
   config.artifactsDir = expandHome(config.artifactsDir);
+  config.profilesDir = expandHome(config.profilesDir);
   if (config.browser.binaryPath !== undefined) config.browser.binaryPath = expandHome(config.browser.binaryPath);
   return { config, source: fs.existsSync(file) ? file : `${file} (missing, using defaults)` };
 }

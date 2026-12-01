@@ -5,13 +5,17 @@ import { ServiceError } from "./errors.ts";
 import { liveClientMessage, type LiveServerMessage, type LogEntry } from "./protocol.ts";
 import type { Session } from "./session.ts";
 
-export type ScreencastSettings = { maxWidth: number; maxHeight: number; quality: number; intervalMs: number };
-
+type ScreencastSettings = { maxWidth: number; maxHeight: number; quality: number; intervalMs: number };
 type FrameListener = (frame: Buffer) => void;
+
+type CastTransport =
+  | { kind: "none" }
+  | { kind: "cdp"; cdp: CDPSession }
+  | { kind: "screenshot"; timer: NodeJS.Timeout; active: boolean };
 
 class Screencast {
   private readonly listeners = new Set<FrameListener>();
-  private cdp: CDPSession | undefined;
+  private transport: CastTransport = { kind: "none" };
   private latest: Buffer | undefined;
   private lastSent = 0;
   private timer: NodeJS.Timeout | undefined;
@@ -50,10 +54,18 @@ class Screencast {
   private async attach(page: Page): Promise<void> {
     await this.detach();
     if (this.listeners.size === 0 || page.isClosed() || this.session.state !== "running") return;
+    if (this.session.screencast === "screenshot") {
+      this.startScreenshotLoop(page);
+      return;
+    }
     const cdp = await this.session.context.newCDPSession(page);
-    this.cdp = cdp;
+    this.transport = { kind: "cdp", cdp };
     cdp.on("Page.screencastFrame", (frame) => {
-      void cdp.send("Page.screencastFrameAck", { sessionId: frame.sessionId }).catch(() => undefined);
+      void cdp.send("Page.screencastFrameAck", { sessionId: frame.sessionId }).catch((error: unknown) => {
+        if (this.session.state === "running" && this.transport.kind === "cdp") {
+          console.error(`screencast ack ${this.session.id}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      });
       this.push(Buffer.from(frame.data, "base64"));
     });
     await cdp.send("Page.startScreencast", {
@@ -64,13 +76,47 @@ class Screencast {
     });
   }
 
+  private startScreenshotLoop(page: Page): void {
+    const state: Extract<CastTransport, { kind: "screenshot" }> = {
+      kind: "screenshot",
+      active: true,
+      timer: setTimeout(() => undefined, 0),
+    };
+    const tick = async () => {
+      if (!state.active || this.listeners.size === 0 || page.isClosed() || this.session.state !== "running") return;
+      try {
+        const frame = await page.screenshot({ type: "jpeg", quality: this.settings.quality });
+        if (state.active) this.push(frame);
+      } catch (error) {
+        if (state.active && !page.isClosed()) {
+          console.error(`screenshot frame ${this.session.id}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (state.active) state.timer = setTimeout(() => void tick(), Math.max(200, this.settings.intervalMs));
+    };
+    this.transport = state;
+    clearTimeout(state.timer);
+    void tick();
+  }
+
   private async detach(): Promise<void> {
-    const cdp = this.cdp;
-    this.cdp = undefined;
-    if (cdp === undefined || this.session.state !== "running") return;
-    if (this.session.context.pages().length === 0) return;
-    await cdp.send("Page.stopScreencast").catch(() => undefined);
-    await cdp.detach().catch(() => undefined);
+    const current = this.transport;
+    this.transport = { kind: "none" };
+    if (current.kind === "none") return;
+    if (current.kind === "screenshot") {
+      current.active = false;
+      clearTimeout(current.timer);
+      return;
+    }
+    if (this.session.state !== "running" || this.session.context.pages().length === 0) return;
+    try {
+      await current.cdp.send("Page.stopScreencast");
+      await current.cdp.detach();
+    } catch (error) {
+      if (this.session.state === "running") {
+        console.error(`screencast detach ${this.session.id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   private push(frame: Buffer): void {
@@ -87,19 +133,18 @@ class Screencast {
   }
 }
 
-function parseJson(text: string): unknown {
+function parseJson(text: string): { ok: true; value: unknown } | { ok: false; error: string } {
   try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
+    return { ok: true, value: JSON.parse(text) };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
 
-export type LiveViewSettings = { full: ScreencastSettings; thumb: ScreencastSettings };
+type LiveViewSettings = { full: ScreencastSettings; thumb: ScreencastSettings };
 
 export class LiveView {
   private readonly casts = new WeakMap<Session, { full: Screencast; thumb: Screencast }>();
-
   private readonly settings: LiveViewSettings;
 
   constructor(settings: LiveViewSettings) {
@@ -131,7 +176,12 @@ export class LiveView {
         send({ type: "error", message: "this connection accepts JSON control messages on the full profile only" });
         return;
       }
-      const parsed = liveClientMessage.safeParse(parseJson(data.toString()));
+      const raw = parseJson(data.toString());
+      if (!raw.ok) {
+        send({ type: "error", message: `invalid JSON: ${raw.error}` });
+        return;
+      }
+      const parsed = liveClientMessage.safeParse(raw.value);
       if (!parsed.success) {
         send({ type: "error", message: `invalid message: ${parsed.error.issues.map((issue) => issue.message).join("; ")}` });
         return;

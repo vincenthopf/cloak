@@ -2,6 +2,7 @@ import fs from "node:fs";
 import {
   healthRecord,
   manifest,
+  profileList,
   recordingList,
   runLine,
   sessionList,
@@ -29,6 +30,8 @@ export type Command = {
 
 const sessionFields = Object.keys(sessionRecord.shape);
 const recordingFields = Object.keys(manifest.shape);
+const identities = ["macos-chrome", "iphone-safari", "linux-desktop"] as const;
+const humanModes = ["off", "default", "careful"] as const;
 
 function one(parsed: Parsed, name: string): string {
   const [value, ...extra] = parsed.positionals;
@@ -64,7 +67,10 @@ function describeSession(session: SessionRecord): string {
     `${session.id} ${session.state}`,
     session.url === "" ? "about:blank" : session.url,
     `title: ${session.title}`,
-    `viewport: ${session.viewport.width}x${session.viewport.height}`,
+    `identity: ${session.identity} (${session.viewport.width}x${session.viewport.height}, ${session.engine})`,
+    ...(session.profile === null ? [] : [`profile: ${session.profile}`]),
+    ...(session.human === "off" ? [] : [`human: ${session.human}`]),
+    ...(session.paceMs === 0 ? [] : [`pace: ${session.paceMs} ms`]),
     `tabs: ${session.tabs}`,
     `recording: ${session.record ? "on" : "off"}`,
     `control: ${session.control === null ? "agent" : `human since ${session.control.since}`}`,
@@ -88,6 +94,43 @@ function viewportFlag(parsed: Parsed): { width: number; height: number } | undef
   return { width, height };
 }
 
+function identityFlag(parsed: Parsed): (typeof identities)[number] | undefined {
+  const raw = stringFlag(parsed, "identity");
+  if (raw === undefined) return undefined;
+  if (!(identities as readonly string[]).includes(raw)) {
+    throw usage("invalid_value", `--identity ${raw} is not valid | valid: ${identities.join(", ")}`);
+  }
+  return raw as (typeof identities)[number];
+}
+
+function profileFlag(parsed: Parsed): string | undefined {
+  const raw = stringFlag(parsed, "profile");
+  if (raw === undefined) return undefined;
+  if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(raw)) {
+    throw usage("invalid_value", `--profile ${raw} must be 1-48 lowercase letters, digits, - or _`);
+  }
+  return raw;
+}
+
+function humanFlag(parsed: Parsed): (typeof humanModes)[number] | undefined {
+  const raw = stringFlag(parsed, "human");
+  if (raw === undefined) return undefined;
+  if (!(humanModes as readonly string[]).includes(raw)) {
+    throw usage("invalid_value", `--human ${raw} is not valid | valid: ${humanModes.join(", ")}`);
+  }
+  return raw as (typeof humanModes)[number];
+}
+
+function paceFlag(parsed: Parsed): number | undefined {
+  const raw = stringFlag(parsed, "pace-ms");
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0 || value > 60000) {
+    throw usage("invalid_value", `--pace-ms ${raw} must be an integer between 0 and 60000`);
+  }
+  return value;
+}
+
 async function readCode(parsed: Parsed): Promise<string> {
   const file = stringFlag(parsed, "file");
   const sources = parsed.positionals.length + (file === undefined ? 0 : 1);
@@ -107,11 +150,11 @@ async function readCode(parsed: Parsed): Promise<string> {
   return source;
 }
 
-function parseJsonLine(line: string): unknown {
+function parseJsonLine(line: string): { ok: true; value: unknown } | { ok: false } {
   try {
-    return JSON.parse(line);
+    return { ok: true, value: JSON.parse(line) };
   } catch {
-    return undefined;
+    return { ok: false };
   }
 }
 
@@ -120,37 +163,65 @@ const jsonFlagHelp = "--json [fields]   compact JSON, optionally only these comm
 export const commands: Command[] = [
   {
     path: ["sessions", "create"],
-    args: "[--viewport WxH] [--no-record]",
+    args: "[--identity NAME] [--profile NAME] [--viewport WxH] [--human MODE] [--pace-ms MS] [--no-record]",
     summary: "create a browser session",
     help: `Creates an isolated browser context on cloakd and prints "created ID".
 Takes about 1 s, or 2 to 4 s when the browser process has to start. When the
-host is at its session cap or below its memory floor, cloakd queues the request
-(30 s by default) and then refuses it with the reason.
+host is at its session/page cap or below its memory floor, cloakd queues the
+request (30 s by default) and then refuses it with the reason.
 
 Flags
-  --viewport WxH    viewport size, default 1440x900 (from cloakd config)
+  --identity NAME   device identity: macos-chrome, iphone-safari, linux-desktop
+  --profile NAME    persistent storage profile (restored on start, saved on stop)
+  --viewport WxH    override the identity viewport size
+  --timezone IANA   timezone id, default Australia/Sydney
+  --locale BCP47    locale, default en-AU
+  --human MODE      human-like input: off (default), default, careful
+  --pace-ms MS      per-domain navigation delay in ms (default 0)
   --no-record       skip video and trace recording
   ${jsonFlagHelp}
 
 Examples
   cloak sessions create
-  cloak sessions create --viewport 390x844 --no-record
-  cloak sessions create --json id`,
+  cloak sessions create --identity iphone-safari --profile shopping
+  cloak sessions create --identity macos-chrome --human default --pace-ms 1200
+  cloak sessions create --json id,identity,viewport`,
     flags: [
+      { name: "identity", kind: "string", value: "NAME", summary: "device identity" },
+      { name: "profile", kind: "string", value: "NAME", summary: "persistent profile name" },
       { name: "viewport", kind: "string", value: "WxH", summary: "viewport size" },
+      { name: "timezone", kind: "string", value: "IANA", summary: "timezone id" },
+      { name: "locale", kind: "string", value: "BCP47", summary: "browser locale" },
+      { name: "human", kind: "string", value: "MODE", summary: "human input cadence" },
+      { name: "pace-ms", kind: "string", value: "MS", summary: "per-domain navigation delay" },
       { name: "no-record", kind: "bool", summary: "skip recording" },
     ],
     jsonFields: sessionFields,
-    coreFields: ["id", "state", "viewport", "record", "liveUrl"],
+    coreFields: ["id", "state", "identity", "viewport", "record", "liveUrl"],
     run: async (parsed) => {
       none(parsed);
       const viewport = viewportFlag(parsed);
+      const identity = identityFlag(parsed);
+      const profile = profileFlag(parsed);
+      const timezone = stringFlag(parsed, "timezone");
+      const locale = stringFlag(parsed, "locale");
+      const human = humanFlag(parsed);
+      const paceMs = paceFlag(parsed);
       const client = new Client();
       const timer = setTimeout(() => writeErr("1s creating session (waits when the host is at capacity)"), 1000);
       const session = await client
-        .json("POST", "/api/sessions", sessionRecord, { ...(viewport === undefined ? {} : { viewport }), record: !boolFlag(parsed, "no-record") })
+        .json("POST", "/api/sessions", sessionRecord, {
+          ...(viewport === undefined ? {} : { viewport }),
+          ...(identity === undefined ? {} : { identity }),
+          ...(profile === undefined ? {} : { profile }),
+          ...(timezone === undefined ? {} : { timezone }),
+          ...(locale === undefined ? {} : { locale }),
+          ...(human === undefined ? {} : { human }),
+          ...(paceMs === undefined ? {} : { paceMs }),
+          record: !boolFlag(parsed, "no-record"),
+        })
         .finally(() => clearTimeout(timer));
-      if (parsed.json.enabled) emitJson(parsed, session, ["id", "state", "viewport", "record", "liveUrl"]);
+      if (parsed.json.enabled) emitJson(parsed, session, ["id", "state", "identity", "viewport", "record", "liveUrl"]);
       else {
         writeOut(`created ${session.id}`);
         writeErr(`next: cloak run --session ${session.id} "await page.goto('https://example.com'); console.log(await snapshot(page))"`);
@@ -170,17 +241,17 @@ Flags
 
 Examples
   cloak sessions list
-  cloak sessions list --json id,state,url`,
+  cloak sessions list --json id,state,identity,url`,
     flags: [{ name: "limit", kind: "string", value: "N", summary: "rows to print" }],
     jsonFields: sessionFields,
-    coreFields: ["id", "state", "url", "title", "createdAt"],
+    coreFields: ["id", "state", "identity", "url", "createdAt"],
     run: async (parsed) => {
       none(parsed);
       const max = limit(parsed, 20);
       const { sessions } = await new Client().json("GET", "/api/sessions", sessionList);
       const shown = sessions.slice(0, max);
       if (parsed.json.enabled) {
-        emitJson(parsed, shown, ["id", "state", "url", "title", "createdAt"]);
+        emitJson(parsed, shown, ["id", "state", "identity", "url", "createdAt"]);
         return 0;
       }
       if (sessions.length === 0) {
@@ -203,7 +274,7 @@ Flags
 
 Examples
   cloak sessions get s_1a2b3c4d5e
-  cloak sessions get s_1a2b3c4d5e --json state,url`,
+  cloak sessions get s_1a2b3c4d5e --json state,identity,url`,
     flags: [],
     jsonFields: sessionFields,
     coreFields: sessionFields,
@@ -219,9 +290,9 @@ Examples
     path: ["sessions", "stop"],
     args: "ID",
     summary: "stop a session and save its recording",
-    help: `Closes the session's browser context and finalises its video and trace.
-Takes 1 to 3 s. Stopping a stopped session prints "unchanged" and exits 0.
-The session can not be started again; its recording stays until deleted.
+    help: `Closes the session's browser context, saves its persistent profile (if named),
+and finalises its video and trace. Takes 1 to 3 s. Stopping a stopped session
+prints "unchanged" and exits 0.
 
 Examples
   cloak sessions stop s_1a2b3c4d5e`,
@@ -279,6 +350,38 @@ Examples
     },
   },
   {
+    path: ["profiles", "list"],
+    args: "",
+    summary: "list saved persistent profiles",
+    help: `Lists saved browser storage profiles on cloakd. Pass a profile name to
+cloak sessions create --profile NAME to reuse cookies and localStorage.
+
+Flags
+  ${jsonFlagHelp}
+
+Examples
+  cloak profiles list
+  cloak profiles list --json`,
+    flags: [],
+    jsonFields: ["profiles"],
+    coreFields: ["profiles"],
+    run: async (parsed) => {
+      none(parsed);
+      const { profiles } = await new Client().json("GET", "/api/profiles", profileList);
+      if (parsed.json.enabled) {
+        json({ profiles });
+        return 0;
+      }
+      if (profiles.length === 0) {
+        writeOut("0 of 0 | no saved profiles; pass --profile NAME to cloak sessions create");
+        return 0;
+      }
+      writeOut(table(["profile"], profiles.map((name) => [name])));
+      writeOut(`${profiles.length} of ${profiles.length}`);
+      return 0;
+    },
+  },
+  {
     path: ["run"],
     args: "[CODE | --file PATH | -] --session ID",
     summary: "run JavaScript against a session's page",
@@ -322,8 +425,9 @@ Examples
       let result: Extract<z.infer<typeof runLine>, { type: "result" }> | undefined;
       const handle = (line: string) => {
         if (line.trim() === "") return;
-        const parsedLine = runLine.safeParse(parseJsonLine(line));
-        if (!parsedLine.success) throw new CliError(1, "bad_response", `cloakd sent an unexpected run line: ${line.slice(0, 200)}`);
+        const raw = parseJsonLine(line);
+        const parsedLine = raw.ok ? runLine.safeParse(raw.value) : undefined;
+        if (parsedLine === undefined || !parsedLine.success) throw new CliError(1, "bad_response", `cloakd sent an unexpected run line: ${line.slice(0, 200)}`);
         if (parsedLine.data.type === "status") writeErr(parsedLine.data.message);
         else result = parsedLine.data;
       };
@@ -414,7 +518,8 @@ Examples
         `${value.sessionId} ${value.outcome}`,
         `started: ${value.startedAt}`,
         `duration: ${duration(value.startedAt, value.endedAt)}`,
-        `viewport: ${value.viewport.width}x${value.viewport.height}`,
+        `identity: ${value.identity} (${value.viewport.width}x${value.viewport.height})`,
+        ...(value.profile === null ? [] : [`profile: ${value.profile}`]),
         `browser: ${value.engine} ${value.browserVersion}`,
         `page: ${client.resolved.url}/#/recordings/${id}`,
         "",
@@ -504,9 +609,19 @@ Examples
         const health = await new Client().json("GET", "/api/health", healthRecord);
         check("server", true, `cloakd ${health.version} at ${resolved.url}`);
         check("auth", true, `accepted as ${health.client}`);
-        check("browser", true, health.browser.running ? `${health.browser.version ?? ""} running, ${health.browser.sessionsServed} of ${health.browser.recycleAfter} sessions before recycle` : "not started; launches with the first session");
+        check(
+          "browser",
+          true,
+          health.browser.running
+            ? `${health.browser.engine} ${health.browser.version ?? ""} running (pid ${health.browser.pid ?? "?"}), ${health.browser.sessionsServed} of ${health.browser.recycleAfter} sessions`
+            : `${health.browser.engine} idle; launches with the first session`,
+        );
         check("memory", health.memory.availableMb >= health.memory.floorMb, `${health.memory.availableMb} MB available, floor ${health.memory.floorMb} MB`);
-        check("sessions", health.sessions.running < health.sessions.max, `${health.sessions.running} of ${health.sessions.max} running`);
+        check(
+          "sessions",
+          health.sessions.running < health.sessions.max && health.sessions.pages < health.sessions.maxPages,
+          `${health.sessions.running} of ${health.sessions.max} sessions, ${health.sessions.pages} of ${health.sessions.maxPages} pages`,
+        );
       } catch (error) {
         if (!(error instanceof CliError)) throw error;
         check(error.reason === "unauthorized" ? "auth" : "server", false, error.message);

@@ -4,7 +4,7 @@ import path from "node:path";
 import { WebSocketServer } from "ws";
 import { z } from "zod";
 import type { Auth } from "./auth.ts";
-import type { Config } from "./config.ts";
+import { publicUrl, type Config } from "./config.ts";
 import { ServiceError } from "./errors.ts";
 import type { LiveView } from "./live-view.ts";
 import { availableMemoryMb } from "./memory.ts";
@@ -12,7 +12,7 @@ import { createSessionBody, runBody, type HealthRecord, type RunLine } from "./p
 import type { Recordings } from "./recordings.ts";
 import type { Sessions } from "./sessions.ts";
 
-export type HttpDeps = {
+type HttpDeps = {
   config: Config;
   auth: Auth;
   sessions: Sessions;
@@ -23,8 +23,8 @@ export type HttpDeps = {
 };
 
 type Context = { request: IncomingMessage; response: ServerResponse; url: URL; client: string };
-type Handler = (context: Context, params: string[]) => Promise<void>;
-type Route = { method: string; pattern: RegExp; handler: Handler };
+type RouteHandler = (context: Context, params: string[]) => Promise<void>;
+type Route = { method: string; pattern: RegExp; handler: RouteHandler };
 
 const contentTypes: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -101,7 +101,23 @@ function serveFile(context: Context, file: string, download: boolean): void {
     return;
   }
   context.response.writeHead(200, { ...headers, "content-length": String(stat.size) });
+  if (context.request.method === "HEAD") {
+    context.response.end();
+    return;
+  }
   fs.createReadStream(file).pipe(context.response);
+}
+
+function isAllowedOrigin(request: IncomingMessage, config: Config): boolean {
+  const origin = request.headers.origin;
+  if (origin === undefined) return true;
+  const parsed = URL.parse(origin);
+  if (parsed === null) return false;
+  if (parsed.host === request.headers.host) return true;
+  const forwardedHost = request.headers["x-forwarded-host"];
+  if (typeof forwardedHost === "string" && parsed.host === forwardedHost.split(",")[0]?.trim()) return true;
+  const configured = URL.parse(publicUrl(config));
+  return configured !== null && parsed.origin === configured.origin;
 }
 
 export function createServer(deps: HttpDeps): http.Server {
@@ -117,10 +133,20 @@ export function createServer(deps: HttpDeps): http.Server {
           client,
           browser: sessions.browserStatus,
           memory: { availableMb: availableMemoryMb(), floorMb: config.sessions.minAvailableMemoryMb },
-          sessions: { running: sessions.running().length, max: config.sessions.max },
+          sessions: {
+            running: sessions.running().length,
+            max: config.sessions.max,
+            pages: sessions.openPages(),
+            maxPages: config.sessions.maxPages,
+          },
         };
         sendJson(response, 200, health);
       },
+    },
+    {
+      method: "GET",
+      pattern: /^\/api\/profiles$/,
+      handler: async ({ response }) => sendJson(response, 200, { profiles: sessions.listProfiles() }),
     },
     {
       method: "GET",
@@ -205,7 +231,8 @@ export function createServer(deps: HttpDeps): http.Server {
 
   const servePublic = (context: Context): boolean => {
     const { url, request, response } = context;
-    if (url.pathname === "/login" && request.method === "GET") {
+    const isRead = request.method === "GET" || request.method === "HEAD";
+    if (url.pathname === "/login" && isRead) {
       serveFile(context, path.join(deps.webDir, "login.html"), false);
       return true;
     }
@@ -220,12 +247,12 @@ export function createServer(deps: HttpDeps): http.Server {
           }, 500);
           return;
         }
-        response.writeHead(303, { location: "/", "set-cookie": auth.createCookie(client) });
+        response.writeHead(303, { location: "/", "set-cookie": auth.createCookie(client, request) });
         response.end();
       }, (error: unknown) => sendError(response, 413, "body_too_large", error instanceof Error ? error.message : String(error)));
       return true;
     }
-    if (url.pathname.startsWith("/assets/") && request.method === "GET") {
+    if (url.pathname.startsWith("/assets/") && isRead) {
       const file = path.join(deps.webDir, path.normalize(url.pathname).replace(/^\/+/, ""));
       if (!file.startsWith(path.join(deps.webDir, "assets")) || !fs.existsSync(file)) return false;
       serveFile(context, file, false);
@@ -288,8 +315,7 @@ export function createServer(deps: HttpDeps): http.Server {
       socket.end(`HTTP/1.1 ${status} ${text}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
     };
     if (auth.identify(request) === undefined) return reject(401, "Unauthorized");
-    const origin = request.headers.origin;
-    if (origin !== undefined && URL.parse(origin)?.host !== request.headers.host) return reject(403, "Forbidden");
+    if (!isAllowedOrigin(request, config)) return reject(403, "Forbidden");
     if (match?.[1] === undefined) return reject(404, "Not Found");
     const profile = url.searchParams.get("profile") === "thumb" ? "thumb" : "full";
     const session = sessions.find(match[1]);

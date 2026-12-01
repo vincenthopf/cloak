@@ -5,7 +5,7 @@ import { commands, type Command } from "./commands.ts";
 import { CliError } from "./errors.ts";
 import { writeErr, writeOut } from "./output.ts";
 
-const version = "2.0.0-dev";
+const version = "2.0.0";
 
 function overview(): string {
   const configured = process.env.CLOAK_URL ?? (fs.existsSync(clientConfigFile) ? `config ${clientConfigFile}` : "not configured");
